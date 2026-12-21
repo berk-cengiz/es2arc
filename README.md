@@ -183,13 +183,26 @@ bucket is created.
 
 - Passwords and keys are never stored in config files: `*_env` fields name environment variables.
   Secrets entered in the UI are stored encrypted (AES-GCM) in the catalog.
-- Elasticsearch needs a read-only user (`read`, `view_index_metadata`, point-in-time); index
-  maintenance additionally needs `delete_index` on the archived patterns.
+- Do not use the `elastic` superuser, and use `https://` URLs: over plain HTTP every request carries
+  the password readably. A dedicated user is enough, for example:
+
+  ```
+  POST _security/role/es2arc
+  {"cluster": ["monitor"],
+   "indices": [{"names": ["<archived patterns>"],
+                "privileges": ["read", "view_index_metadata", "monitor", "delete_index", "manage"]}]}
+  POST _security/user/es2arc {"password": "...", "roles": ["es2arc"]}
+  ```
+
+  `delete_index` is needed only for index maintenance (deleting archived indices) and `manage` only
+  for changing replicas; leave them out for a read-only user. Restore targets need `create_index` and
+  `write` on the restored index names.
 - The archive contains personal data. `search_audit` records who searched what and when; opening a
   record's details counts as a search.
 - Web: scrypt password hashes; session in an httpOnly, SameSite=Strict cookie (12 h), only its hash in
-  the database; state-changing requests require `X-Requested-With: es2arc`; 5 failed logins lock the user
-  for 5 minutes; sessions end when the password changes or the account is disabled.
+  the database; state-changing requests require `X-Requested-With: es2arc`;
+  logins stop for 5 minutes after 5 failures for one user from one address, 20 from one address, or
+  20 for one user from any address; sessions end when the password changes or the account is disabled.
 - No free-form SQL in the web UI (DuckDB could read server files and S3 keys); `es2arc sql` is CLI-only.
 - Serve the UI behind HTTPS and set `ES2ARC_COOKIE_SECURE=1`.
 

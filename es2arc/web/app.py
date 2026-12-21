@@ -107,7 +107,8 @@ class _TrustedProxy:
             # The proxy appends the address it saw last, so the rightmost entry is the one to trust.
             ip = fwd.split(",")[-1].strip() if fwd else ""
             proto = headers.get(b"x-forwarded-proto", b"").decode("latin-1").strip().lower()
-            scope = dict(scope)
+            # Changed in place, as uvicorn's own proxy middleware does, so its access log shows the
+            # real client too.
             if ip:
                 scope["client"] = (ip, 0)
             if proto in ("http", "https"):
@@ -146,13 +147,17 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 class _LoginThrottle:
     """Short lockout after repeated failed logins.
 
-    Counted per (username, client IP) - so someone else cannot lock an account out from another
-    address - and per client IP across all usernames (limits password spraying). Every attempt is
+    Counted per (username, client IP) - 5 tries - and per client IP across all usernames (limits
+    password spraying). A looser limit per username across all addresses (20 tries) stops guessing
+    from many IPs; that one can be used to keep a user out for a while, so it is set well above what
+    a person mistyping reaches. Every attempt is
     counted *before* the password is checked, so parallel requests cannot slip past the limit;
     a successful login clears that (username, IP) counter."""
 
-    def __init__(self, limit: int = 5, ip_limit: int = 20, lock_seconds: int = 300, max_keys: int = 10_000):
-        self.limit, self.ip_limit, self.lock_seconds, self.max_keys = limit, ip_limit, lock_seconds, max_keys
+    def __init__(self, limit: int = 5, ip_limit: int = 20, user_limit: int = 20, lock_seconds: int = 300,
+                 max_keys: int = 10_000):
+        self.limit, self.ip_limit, self.user_limit = limit, ip_limit, user_limit
+        self.lock_seconds, self.max_keys = lock_seconds, max_keys
         self.state: dict[tuple[str, str], tuple[int, float]] = {}
         self.lock = threading.Lock()
 
@@ -171,11 +176,14 @@ class _LoginThrottle:
         with self.lock:
             if len(self.state) > self.max_keys:  # drop expired entries so the map cannot grow forever
                 self.state = {k: v for k, v in self.state.items() if v[1] > now}
-            return self._bump(("ip", ip), self.ip_limit, now) and self._bump((username, ip), self.limit, now)
+            return (self._bump(("ip", ip), self.ip_limit, now)
+                    and self._bump(("user", username), self.user_limit, now)
+                    and self._bump((username, ip), self.limit, now))
 
     def success(self, username: str, ip: str) -> None:
         with self.lock:
             self.state.pop((username, ip), None)
+            self.state.pop(("user", username), None)
             fails, until = self.state.get(("ip", ip), (0, 0.0))
             if fails:
                 self.state[("ip", ip)] = (fails - 1, until)  # a successful login does not count against the IP
@@ -339,7 +347,7 @@ _FORBIDDEN_ENV_PREFIXES = ("ES2ARC_", "DATABASE_URL", "POSTGRES", "PG", "MINIO_R
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
-def _check_credentials(cfg: TenantConfig) -> None:
+def _check_credentials(cfg: TenantConfig, fresh: frozenset[str] = frozenset()) -> None:
     """Credentials in a tenant config must not be redirectable to another host.
 
     - A stored secret (password_secret / api_key_secret) only works with the URL it was stored for
@@ -348,6 +356,9 @@ def _check_credentials(cfg: TenantConfig) -> None:
     - An *_env credential is bound to the address it is used with: the web UI may keep a
       (variable, address) pair that a saved project already uses, or one that the server operator
       allows in ES2ARC_CREDENTIAL_ENV ("NAME=url, ..."), but not send a variable to a new address.
+    - A stored secret must not be sent with weaker TLS than the saved project uses it with (http
+      instead of https, certificate checks off, another CA), unless it was entered again just now
+      (`fresh`): otherwise someone who can intercept the traffic could read it.
     - Every address must parse the same way for us and for the clients (see secrets.endpoint)."""
     from .. import secrets
     conns = _conns(cfg)
@@ -368,6 +379,17 @@ def _check_credentials(cfg: TenantConfig) -> None:
             if ref and ref != secrets.es_name(cfg.id, url):
                 raise HTTPException(400, _("the stored password belongs to another address; enter the password again for {url}",
                                            url=url))
+    try:
+        saved = _tls_by_secret(catalog.get_tenant(cfg.id))
+    except KeyError:
+        saved = {}
+    for ref, settings in _tls_by_secret(cfg).items():
+        if ref in fresh or ref not in saved:
+            continue
+        for url, tls in settings:
+            if not any(_tls_at_least(tls, old) for _u, old in saved[ref]):
+                raise HTTPException(400, _("TLS settings for {url} are weaker than before; enter the password again",
+                                           url=url))
     bindings = _env_bindings(cfg)
     for name, _key in bindings:
         if not _ENV_NAME.match(name) or name.upper().startswith(_FORBIDDEN_ENV_PREFIXES):
@@ -377,6 +399,27 @@ def _check_credentials(cfg: TenantConfig) -> None:
         name, key = sorted(new)[0]
         raise HTTPException(400, _("{name} is not allowed for {url}; the server operator must allow it "
                                    "(ES2ARC_CREDENTIAL_ENV) or enter a password instead", name=name, url=key))
+
+
+def _tls_by_secret(cfg: TenantConfig) -> dict[str, list[tuple[str, tuple[str, bool, str | None]]]]:
+    """Stored secret -> [(url, (scheme, verify_certs, ca_certs))] for every connection that sends it."""
+    out: dict[str, list] = {}
+    for c in [*cfg.sources, *(r for s in cfg.sources for r in s.restore_targets)]:
+        tls = (c.url.split(":", 1)[0].lower(), bool(c.verify_certs), c.ca_certs or None)
+        for ref in {c.auth.password_secret, c.auth.api_key_secret} - {None}:
+            out.setdefault(ref, []).append((c.url, tls))
+    return out
+
+
+def _tls_at_least(new: tuple[str, bool, str | None], old: tuple[str, bool, str | None]) -> bool:
+    """True if `new` protects a password at least as well as `old`."""
+    (scheme, verify, ca), (old_scheme, old_verify, old_ca) = new, old
+    if old_scheme == "https" and scheme != "https":
+        return False
+    if old_verify and not verify:
+        return False
+    # Another CA file could trust any certificate; the system CAs (None) are always fine.
+    return not verify or ca is None or ca == old_ca
 
 
 def _conns(cfg: TenantConfig) -> list:
@@ -476,9 +519,13 @@ def _conn_auth(c: ConnBody) -> tuple[tuple[str | None, str | None] | None, str |
     if not c.secret and c.tenant:
         t = _tenant(c.tenant)
         url = c.url.rstrip("/")
-        existing = next((s.auth for s in t.sources if s.url.rstrip("/") == url and s.auth.type == c.auth_type), None)
-        if existing is None:
+        matches = [s for s in t.sources if s.url.rstrip("/") == url and s.auth.type == c.auth_type]
+        if not matches:
             raise HTTPException(400, _("no stored password for this ES in the project; enter the password"))
+        if not c.verify_certs and any(s.verify_certs for s in matches):
+            raise HTTPException(400, _("TLS settings for {url} are weaker than before; enter the password again",
+                                       url=url))
+        existing = matches[0].auth
     try:
         if c.auth_type == "basic":
             pw = c.secret or existing.password()
@@ -642,7 +689,8 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
         cfg = TenantConfig.model_validate(tenant_dict)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    _check_credentials(cfg)
+    _check_credentials(cfg, frozenset({auth.password_secret, auth.api_key_secret} - {None}) if c.secret
+                       else frozenset())
     catalog.upsert_tenant(cfg)
     catalog.log_activity(user["username"], "wizard_apply", {"tenant": tid, "new": body.new_tenant,
                                                            "sources": names, "url": c.url})

@@ -98,3 +98,10 @@ def test_sort_by_validation():
     with pytest.raises(ValueError):
         SourceConfig(name="src", url="http://x", indices="i", sort_by=["nope"])
     assert SourceConfig(name="src", url="http://x", indices="i", sort_by=["url", "ts"]).sort_by == ["url", "ts"]
+
+
+def test_note_cache_does_not_keep_payloads():
+    n = BlobNoter()
+    first = n.text(b64(PNG))
+    assert n.text(b64(PNG)) == first and n.stats.noted == 2       # served from the cache
+    assert all(isinstance(k, bytes) and len(k) <= 32 for k in n._cache)

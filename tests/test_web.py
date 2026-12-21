@@ -295,6 +295,10 @@ def test_tenant_credentials_cannot_be_redirected(client, monkeypatch):
     r = put(lambda s: secret(s, "http://10.9.9.9:9200", secrets.es_name("projb", "http://10.9.9.9:9200")))
     assert r.status_code == 400
     assert put(lambda s: secret(s, "http://10.9.9.9:9200/", other)).status_code == 200
+    # The stored password cannot then be sent with weaker TLS (checks off, another CA) without entering it again.
+    for weaker in ({"verify_certs": False}, {"ca_certs": "/tmp/any.pem"}):
+        r = put(lambda s: (secret(s, "http://10.9.9.9:9200/", other), s.update(weaker)))
+        assert r.status_code == 400 and "weaker" in r.json()["detail"], weaker
     assert client.put("/api/tenants/proja", headers=H, json=cfg).status_code == 200
     actions = [a["action"] for a in client.get("/api/audit/activity").json()["items"]]
     assert "tenant_update" in actions and "login" in actions
@@ -723,6 +727,20 @@ def test_login_throttle_is_per_user_and_ip():
     assert not t.attempt("zed", "1.1.1.1")            # spraying from one address stops
     t.success("admin", "2.2.2.2")
     assert t.attempt("admin", "2.2.2.2")
+    # Guessing one user's password from many addresses stops too.
+    t = _LoginThrottle(limit=3, ip_limit=6, user_limit=4)
+    assert all(t.attempt("admin", f"9.9.9.{i}") for i in range(4))
+    assert not t.attempt("admin", "9.9.9.200") and t.attempt("bob", "9.9.9.200")
+
+
+def test_tls_downgrade_rules():
+    from es2arc.web.app import _tls_at_least
+    https = ("https", True, None)
+    assert _tls_at_least(https, https) and _tls_at_least(("https", True, None), ("https", True, "/ca.pem"))
+    assert not _tls_at_least(("http", True, None), https)
+    assert not _tls_at_least(("https", False, None), https)
+    assert not _tls_at_least(("https", True, "/other.pem"), ("https", True, "/ca.pem"))
+    assert _tls_at_least(https, ("http", False, None))
 
 
 def test_csv_export_neutralizes_formulas():
@@ -747,6 +765,8 @@ def test_trusted_proxy_only_rewrites_from_trusted_addresses():
         scope = {"type": "http", "client": (client_ip, 1), "scheme": "http",
                  "headers": [(b"x-forwarded-for", b"6.6.6.6, 1.2.3.4"), (b"x-forwarded-proto", b"https")]}
         asyncio.run(_TrustedProxy(inner, spec)(scope, None, None))
+        # uvicorn's access log reads the server's own scope, so it must carry the rewritten client too.
+        assert scope["client"][0] == seen["client"]
         return seen["client"], seen["scheme"]
     assert call("172.18.0.5", "172.18.0.5") == ("1.2.3.4", "https")   # rightmost entry, from the proxy
     assert call("172.18.0.9", "172.18.0.5") == ("172.18.0.9", "http")  # anyone else: headers ignored

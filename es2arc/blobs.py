@@ -87,13 +87,15 @@ class BlobNoter:
         self.min_length = min_length
         self.pattern = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % min_length)
         self.stats = BlobStats()
-        # The same document repeats many times in a day; avoids repeating decode+hash.
-        self._cache: dict[str, str | None] = {}
+        # The same document repeats many times in a day; avoids repeating decode+hash. Keyed by a
+        # digest, so long payloads are not kept alive by the cache.
+        self._cache: dict[bytes, str | None] = {}
 
     def _replace(self, m: re.Match) -> str:
         text = m.group(0)
-        if text in self._cache:
-            note = self._cache[text]
+        key = hashlib.blake2b(text.encode(), digest_size=16).digest()
+        if key in self._cache:
+            note = self._cache[key]
         else:
             note = None
             data = _decode(text)
@@ -101,9 +103,9 @@ class BlobNoter:
                 kind = _kind(data)
                 if kind not in self.keep_kinds:
                     note = "{{blob:%s:%d:%s}}" % (hashlib.sha256(data).hexdigest(), len(data), kind)
-            if len(self._cache) > 512:
+            if len(self._cache) > 4096:
                 self._cache.clear()
-            self._cache[text] = note
+            self._cache[key] = note
         if note is None:
             return text
         self.stats.noted += 1

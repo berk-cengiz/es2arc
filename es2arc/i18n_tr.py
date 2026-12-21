@@ -10,6 +10,7 @@ TR: dict[str, str] = {
     "search failed; see the server log ({kind})": "arama başarısız; ayrıntı sunucu günlüğünde ({kind})",
     "you already have a search running; wait for it or cancel it": "zaten çalışan bir aramanız var; bitmesini bekleyin ya da iptal edin",
     "the stored password belongs to another address; enter the password again for {url}": "kayıtlı şifre başka bir adrese ait; {url} için şifreyi yeniden girin",
+    "TLS settings for {url} are weaker than before; enter the password again": "{url} için TLS ayarları öncekinden zayıf; şifreyi yeniden girin",
     "this environment variable cannot be used as a credential: {name}": "bu ortam değişkeni kimlik bilgisi olarak kullanılamaz: {name}",
     "  lock {until:%Y-%m-%d}": "  kilit {until:%Y-%m-%d}",
     "'{action}' is not possible in this state ({status})": "'{action}' bu durumda yapılamaz ({status})",

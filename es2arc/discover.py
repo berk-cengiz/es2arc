@@ -1,15 +1,15 @@
-"""Yeni proje sihirbazı için ES keşfi (yalnız okuma).
+"""ES discovery for the new project wizard (read-only).
 
-Bir ES'teki indeksleri uygulama ailelerine ayırır (ad sonundaki tarih / rollover numarası atılarak),
-her aile için es2arc'ın gün bazlı arşivine uygun olup olmadığını kontrol eder ve kaynak ayarı önerir:
+Groups the indices of an ES cluster into application families (dropping the trailing date / rollover
+number from the name), checks whether each family fits es2arc's per-day archive and suggests source settings:
 
-- Zaman alanı var mı, her belgede dolu mu (yoksa gün ayrılamaz: arşivlenemez / eksik kalır)
-- İndeks adındaki tarih ile içindeki kayıtların tarihi örtüşüyor mu (taşma: silme gecikir)
-- İndeks deseni başka ailelerin indekslerini de yakalıyor mu
-- Alan profili (serilog / ecs / generic) ve IP, kullanıcı, yol gibi çekirdek kolonların alan adları
-- Kişisel / gizli veri içerebilecek alanlar, ILM (ES kendisi siliyor mu), günlük hacme göre okuma ayarı
+- Is there a time field, and is it set in every document (otherwise days cannot be split: not archivable / incomplete)
+- Does the date in the index name match the dates of its records (spill: deletion is delayed)
+- Does the index pattern also match indices of other families
+- Field profile (serilog / ecs / generic) and field names of core columns such as IP, user, path
+- Fields that may hold personal / secret data, ILM (does ES delete by itself), read settings by daily volume
 
-Üretim ES'ini yormamak için yalnız ucuz istekler kullanılır (cat, mapping, min/max, _index terms).
+Only cheap requests are used so as not to load the production ES (cat, mapping, min/max, _index terms).
 """
 
 from __future__ import annotations
@@ -19,9 +19,10 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 
+from .i18n import _
 from .profiles import PROFILES
 
-# Ad sonundaki tarih: 2024, 2024-01, 2024.01.15, 202401, 2024-01-3 (ay içi parça), -000001 (rollover)
+# Trailing date in the name: 2024, 2024-01, 2024.01.15, 202401, 2024-01-3 (part within a month), -000001 (rollover)
 _DATE_TAIL = re.compile(
     r"^(?P<prefix>.*?)(?P<sep>[-_.]+)"
     r"(?P<y>(?:19|20)\d{2})(?:(?P<s1>[-_.]?)(?P<m>0[1-9]|1[0-2])(?:(?P<s2>[-_.]?)(?P<d>0[1-9]|[12]\d|3[01]))?)?"
@@ -34,7 +35,7 @@ _SENSITIVE = re.compile(
 _TS_PREFERRED = ["@timestamp", "timestamp", "Timestamp", "time", "datetime", "date", "createdAt", "created_at",
                  "eventTime", "log_time"]
 
-# Çekirdek kolon -> profil dışı sık görülen alan adları (karşılaştırma küçük harf, _ ve - atılarak)
+# Core column -> common field names outside the profiles (compared lowercased, with _ and - removed)
 _CORE_HINTS: dict[str, list[str]] = {
     "src_ip": ["ipaddress", "ip", "clientip", "remoteip", "remoteipaddress", "cfconnectingip", "trueclientip",
                "xrealip", "sourceip", "srcip", "userip"],
@@ -71,7 +72,7 @@ class Family:
 
 
 def parse_index_name(name: str) -> tuple[str, str, str, tuple[dt.date, dt.date] | None]:
-    """(aile öneki, desen, bölümleme, adın gösterdiği dönem [başlangıç, bitiş)). Tarih yoksa dönem None."""
+    """(family prefix, pattern, granularity, period named by the index [start, end)). Period is None without a date."""
     m = _DATE_TAIL.match(name)
     if m and m.group("prefix"):
         y, mo, d = int(m.group("y")), m.group("m"), m.group("d")
@@ -93,7 +94,7 @@ def parse_index_name(name: str) -> tuple[str, str, str, tuple[dt.date, dt.date] 
 
 
 def group_families(indices: list[dict]) -> list[Family]:
-    """İndeksleri ailelere ayırır. `indices`: [{index, docs, pri_bytes, ...}] (sistem indeksleri hariç)."""
+    """Groups indices into families. `indices`: [{index, docs, pri_bytes, ...}] (excluding system indices)."""
     fams: dict[tuple[str, str], Family] = {}
     for idx in indices:
         prefix, pattern, gran, period = parse_index_name(idx["index"])
@@ -111,7 +112,7 @@ def group_families(indices: list[dict]) -> list[Family]:
 
 
 def pattern_overlaps(families: list[Family]) -> dict[str, list[str]]:
-    """Desen -> desenin yakaladığı ama başka aileye ait indeksler."""
+    """Pattern -> indices the pattern matches that belong to another family."""
     out: dict[str, list[str]] = {}
     for f in families:
         own = {i["index"] for i in f.indices}
@@ -123,12 +124,12 @@ def pattern_overlaps(families: list[Family]) -> dict[str, list[str]]:
 
 
 def suggest_names(prefixes: list[str]) -> list[str]:
-    """Kaynak adı önerileri: küçük harf, _ ve . yerine -, ortak ilk bölüm (ör. 'acme-') atılır."""
+    """Source name suggestions: lowercase, - instead of _ and ., the common first part (e.g. 'acme-') dropped."""
     def clean(p: str) -> str:
         p = p.translate(_TR).lower()
         return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]", "-", p)).strip("-")
     cleaned = [clean(p) for p in prefixes]
-    # Ailelerin çoğunun paylaştığı ilk bölüm (ör. 'acme-') proje adıdır; kaynak adında tekrarlanmaz
+    # The first part shared by most families (e.g. 'acme-') is the project name; not repeated in source names
     from collections import Counter
     firsts = Counter(c.split("-", 1)[0] for c in cleaned if "-" in c)
     if len(cleaned) > 1 and firsts:
@@ -150,7 +151,7 @@ def suggest_names(prefixes: list[str]) -> list[str]:
 
 
 def flatten_mapping(mapping: dict) -> dict[str, str]:
-    """{alan_yolu: tür}; çoklu alanlar (text.keyword) hariç."""
+    """{field_path: type}; excluding multi-fields (text.keyword)."""
     out: dict[str, str] = {}
 
     def walk(prefix: str, props: dict) -> None:
@@ -173,17 +174,17 @@ def detect_profile(fields: dict[str, str]) -> str:
 
 
 def suggest_fields(fields: dict[str, str], profile: str) -> dict[str, list[str]]:
-    """Profilin bulamayacağı çekirdek kolon alanları (yalnız mapping'de gerçekten olanlar)."""
+    """Core column fields the profile will not find (only those actually in the mapping)."""
     defaults = PROFILES.get(profile, {})
     out: dict[str, list[str]] = {}
     for col, hints in _CORE_HINTS.items():
         if any(p in fields for p in defaults.get(col, [])):
-            continue  # profil zaten buluyor
+            continue  # the profile already finds it
         found = []
         for hint in hints:
             for path, typ in fields.items():
-                # yalnız üst düzey ya da bir alt düzey alanlar (fields.IP_ADDRESS, source.ip); derindeki
-                # aynı adlı alanlar (ör. bir yanıt gövdesinin içindeki Path) yanıltıcı olur
+                # only top-level or one-level-down fields (fields.IP_ADDRESS, source.ip); deeper fields
+                # with the same name (e.g. Path inside a response body) would be misleading
                 if typ in ("object", "nested", "binary") or path in found or path.count(".") > 1:
                     continue
                 if _norm(path.rsplit(".", 1)[-1]) == hint:
@@ -206,7 +207,7 @@ def pick_timestamp(fields: dict[str, str]) -> tuple[str | None, list[str]]:
 
 
 def read_settings(pri_bytes: int, docs: int, days: int) -> dict:
-    """Günlük hacme göre okuma ayarı önerisi."""
+    """Suggested read settings based on daily volume."""
     per_day = pri_bytes / max(days, 1)
     avg_doc = pri_bytes / max(docs, 1)
     gb = per_day / 1e9
@@ -217,7 +218,7 @@ def read_settings(pri_bytes: int, docs: int, days: int) -> dict:
 
 
 def pick_test_day(histogram: list[tuple[dt.date, int]], today: dt.date) -> dt.date | None:
-    """Deneme günü: dünden eski, son günlerin en yoğununun en az yarısı kadar kayıt içeren en yeni gün."""
+    """Test day: the newest day older than yesterday with at least half the records of the busiest recent day."""
     days = [(d, n) for d, n in histogram if d < today - dt.timedelta(days=1) and n > 0]
     if not days:
         return None
@@ -231,7 +232,7 @@ def pick_test_day(histogram: list[tuple[dt.date, int]], today: dt.date) -> dt.da
 
 def spill_check(per_index: dict[str, tuple[dt.datetime | None, dt.datetime | None]],
                 indices: list[dict]) -> list[dict]:
-    """Adındaki dönemin dışına (1 günden fazla) taşan indeksler."""
+    """Indices whose records spill outside the period in their name (by more than 1 day)."""
     out = []
     for i in indices:
         period = i.get("period")
@@ -239,7 +240,7 @@ def spill_check(per_index: dict[str, tuple[dt.datetime | None, dt.datetime | Non
         if not period or mn is None or mx is None:
             continue
         start, end = period
-        # İndeks adı çoğu zaman yerel saate göre (UTC+3): sınırda 1-2 günlük taşma olağan
+        # Index names are often in local time (UTC+3): a 1-2 day spill at the boundary is normal
         before = (start - mn.date()).days
         after = (mx.date() - end).days + 1
         if before > 2 or after > 2:
@@ -248,7 +249,7 @@ def spill_check(per_index: dict[str, tuple[dt.datetime | None, dt.datetime | Non
     return out
 
 
-# --- ES ile konuşan kısım --------------------------------------------------------
+# --- Part that talks to ES --------------------------------------------------------
 
 def _ts(v) -> dt.datetime | None:
     if v is None:
@@ -266,7 +267,8 @@ def discover(es, *, today: dt.date | None = None, max_families: int = 40) -> dic
         cluster.update(health=h["status"], nodes=h["number_of_nodes"], unassigned=h["unassigned_shards"])
         if h["unassigned_shards"] and h["number_of_nodes"] == 1:
             cluster["warnings"].append(
-                f"{h['unassigned_shards']} kopya shard atanamıyor (tek düğüm). Arşivi etkilemez; kopya sayısı 0 yapılırsa durum yeşile döner.")
+                _("{n} replica shards cannot be assigned (single node). This does not affect the archive; setting replicas to 0 turns the status green.",
+                  n=h['unassigned_shards']))
     except Exception:
         pass
     try:
@@ -276,11 +278,11 @@ def discover(es, *, today: dt.date | None = None, max_families: int = 40) -> dic
             total = sum(int(a["disk.total"]) for a in alloc)
             cluster.update(disk_used=used, disk_total=total)
             if total and used / total > 0.8:
-                cluster["warnings"].append(f"ES diski %{round(100 * used / total)} dolu.")
+                cluster["warnings"].append(_("ES disk is {pct}% full.", pct=round(100 * used / total)))
     except Exception:
         pass
     if int(version.split(".")[0]) < 7 or version.startswith("7.") and int(version.split(".")[1]) < 10:
-        cluster["warnings"].append("ES 7.10'dan eski: point-in-time desteklenmiyor, aktarım çalışmaz.")
+        cluster["warnings"].append(_("ES is older than 7.10: point-in-time is not supported, export will not work."))
 
     rows = es.cat.indices(format="json", bytes="b", expand_wildcards="open",
                           h="index,docs.count,pri.store.size,store.size,creation.date,health,rep")
@@ -288,7 +290,7 @@ def discover(es, *, today: dt.date | None = None, max_families: int = 40) -> dic
                 "created": int(r.get("creation.date") or 0)}
                for r in rows if not r["index"].startswith(".")]
     families = group_families(indices)
-    # Veri akışları (data stream): arka indeksleri .ds-* adlı, desen olarak akışın adı kullanılır
+    # Data streams: backing indices are named .ds-*, the stream name is used as the pattern
     try:
         backing = {r["index"]: r for r in rows if r["index"].startswith(".ds-")}
         for ds in es.indices.get_data_stream(name="*").get("data_streams", []):
@@ -306,7 +308,7 @@ def discover(es, *, today: dt.date | None = None, max_families: int = 40) -> dic
     overlaps = pattern_overlaps(families)
     names = suggest_names([f.prefix for f in families])
 
-    # ILM: hangi indeks hangi politikada, politika kaç günde siliyor
+    # ILM: which index is in which policy, after how many days the policy deletes
     ilm: dict[str, str] = {}
     delete_after: dict[str, int] = {}
     try:
@@ -324,7 +326,8 @@ def discover(es, *, today: dt.date | None = None, max_families: int = 40) -> dic
         out.append(_family(es, fam, name, overlaps.get(fam.pattern, []), ilm, delete_after, today))
     skipped = len(families) - len(out)
     if skipped > 0:
-        cluster["warnings"].append(f"{skipped} küçük aile daha var; yalnız en büyük {max_families} aile incelendi.")
+        cluster["warnings"].append(_("{skipped} more small families; only the largest {max_families} were examined.",
+                                      skipped=skipped, max_families=max_families))
     return {"cluster": cluster, "families": out}
 
 
@@ -338,30 +341,33 @@ def _family(es, fam: Family, name: str, overlap: list[str], ilm: dict, delete_af
         "indices": [i["index"] for i in fam.indices][:200],
     }
     if overlap:
-        warnings.append(f"Desen başka ailelerin {len(overlap)} indeksini de kapsıyor (ör. {overlap[0]}); deseni daraltın.")
+        warnings.append(_("The pattern also matches {n} indices of other families (e.g. {example}); narrow the pattern.",
+                           n=len(overlap), example=overlap[0]))
     try:
         mapping = es.indices.get_mapping(index=latest)
         fields = flatten_mapping(next(iter(mapping.values()))["mappings"])
     except Exception as exc:
         fields = {}
-        warnings.append(f"Alan yapısı okunamadı: {exc}")
+        warnings.append(_("Could not read the field mapping: {error}", error=exc))
     ts, date_fields = pick_timestamp(fields)
     profile = detect_profile(fields)
     res.update(timestamp_field=ts, date_fields=date_fields[:20], profile=profile, field_count=len(fields),
                fields=suggest_fields(fields, profile), sensitive=sensitive_fields(fields)[:30])
     if len(fields) > 1000:
-        warnings.append(f"{len(fields)} farklı alan var (alan patlaması); arşivde ham JSON olarak saklanır, aramada yalnız çekirdek kolonlar süzülür.")
+        warnings.append(_("There are {n} distinct fields (field explosion); stored as raw JSON in the archive, search filters only on core columns.",
+                           n=len(fields)))
     if res["sensitive"]:
-        warnings.append(f"Kişisel / gizli veri olabilecek {len(res['sensitive'])} alan var (ör. {', '.join(res['sensitive'][:3])}); arşivde olduğu gibi saklanır.")
+        warnings.append(_("There are {n} fields that may hold personal / secret data (e.g. {examples}); they are stored as is in the archive.",
+                           n=len(res['sensitive']), examples=', '.join(res['sensitive'][:3])))
 
     first = last = None
     test_day = None
     spill: list[dict] = []
     missing = None
     if fam.docs == 0:
-        blocked.append("İndekslerde hiç belge yok.")
+        blocked.append(_("The indices have no documents."))
     elif not ts:
-        blocked.append("Tarih türünde bir alan yok: kayıtlar günlere ayrılamaz, gün bazlı arşivlenemez.")
+        blocked.append(_("No date-type field: records cannot be split into days, so they cannot be archived per day."))
     else:
         try:
             r = es.search(index=fam.pattern, size=0, request_timeout=60, expand_wildcards="open",
@@ -373,15 +379,16 @@ def _family(es, fam: Family, name: str, overlap: list[str], ilm: dict, delete_af
             per_index = {b["key"]: (_ts(b["mn"]["value"]), _ts(b["mx"]["value"])) for b in a["idx"]["buckets"]}
             spill = spill_check(per_index, fam.indices)
         except Exception as exc:
-            warnings.append(f"Tarih aralığı okunamadı: {str(exc)[:200]}")
+            warnings.append(_("Could not read the date range: {error}", error=str(exc)[:200]))
         try:
             missing = es.count(index=fam.pattern, request_timeout=60, expand_wildcards="open",
                                query={"bool": {"must_not": {"exists": {"field": ts}}}})["count"]
         except Exception:
-            warnings.append("Zaman alanı boş belgeler sayılamadı.")
+            warnings.append(_("Could not count documents with an empty time field."))
         if missing:
             pct = 100 * missing / max(fam.docs, 1)
-            msg = f"{missing:,} belgede (%{pct:.2f}) {ts} boş: bu belgeler hiçbir güne düşmez, arşive alınmaz."
+            msg = _("{missing:,} documents ({pct:.2f}%) have an empty {field}: they fall on no day and are not archived.",
+                    missing=missing, pct=pct, field=ts)
             (blocked if pct > 5 else warnings).append(msg)
         if last:
             try:
@@ -396,18 +403,20 @@ def _family(es, fam: Family, name: str, overlap: list[str], ilm: dict, delete_af
             except Exception:
                 pass
         if spill:
-            warnings.append(
-                f"{len(spill)} indeksin içindeki kayıtlar adındaki dönemin dışına taşıyor (ör. {spill[0]['index']}: "
-                f"{spill[0]['first']} → {spill[0]['last']}). Gün bazlı arşiv bunu doğru ayırır; ama bir indeks ancak "
-                "taşan günleri de arşivlenince ES'ten silinebilir.")
+            warnings.append(_(
+                "Records in {n} indices spill outside the period in their name (e.g. {index}: {first} → {last}). "
+                "The per-day archive splits this correctly, but an index can be deleted from ES only once its "
+                "spilled days are archived too.",
+                n=len(spill), index=spill[0]['index'], first=spill[0]['first'], last=spill[0]['last']))
         if (first and first.year < 2000) or (last and last.date() > today + dt.timedelta(days=2)):
-            warnings.append(f"Tarihlerde tutarsız uç değer var ({first and first.date()} → {last and last.date()}); "
-                            "yanlış saatli kayıtlar ilgisiz günlere düşebilir.")
+            warnings.append(_("Dates have inconsistent extreme values ({first} → {last}); "
+                              "records with wrong clocks may fall on unrelated days.",
+                              first=first and first.date(), last=last and last.date()))
     if fam.granularity == "none":
-        warnings.append("İndeks adında tarih yok: tek parça indeks. Gün bazlı arşivlenir; ama ES'ten silme ancak "
-                        "indeksin bütün günleri arşivlenip yeni kayıt gelmeyince mümkün olur.")
+        warnings.append(_("No date in the index name: a single index. It is archived per day, but it can be deleted "
+                          "from ES only after all its days are archived and no new records arrive."))
     if fam.granularity == "mixed":
-        warnings.append("Ailede farklı bölümlemeli indeksler var (ör. aylık ve günlük).")
+        warnings.append(_("The family has indices with different granularity (e.g. monthly and daily)."))
 
     days = (last.date() - first.date()).days + 1 if first and last else max(len(fam.indices), 1)
     policies = {ilm[i["index"]] for i in fam.indices if i["index"] in ilm}

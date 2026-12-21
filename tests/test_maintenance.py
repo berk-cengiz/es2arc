@@ -88,7 +88,7 @@ def test_delete_refuses_index_with_untimed_docs():
     with mock.patch.object(maintenance, "refresh"), \
             mock.patch.object(maintenance, "make_client", return_value=es), \
             mock.patch.object(maintenance, "_index_days", return_value=dict(DAYS)):
-        with pytest.raises(ValueError, match="günlere düşen"):
+        with pytest.raises(ValueError, match="fall on days"):
             maintenance.delete_index(t, t.sources[0], "app-2025.03", "test")
     es.indices.delete.assert_not_called()
 
@@ -123,7 +123,7 @@ def test_delete_accepts_data_stream_backing_index():
     import pytest
 
     es = _ds_es([".ds-logs-x-2025.02.24-000003", ".ds-logs-x-2025.03.24-000004"])
-    with pytest.raises(ValueError, match="günlere düşen"):  # desen kontrolünü geçti, sonraki sınava geldi
+    with pytest.raises(ValueError, match="fall on days"):  # desen kontrolünü geçti, sonraki sınava geldi
         _delete_with(es, ".ds-logs-x-2025.02.24-000003", indices="logs-x")
     es.indices.delete.assert_not_called()
 
@@ -132,10 +132,10 @@ def test_delete_refuses_data_stream_write_index_and_foreign_index():
     import pytest
 
     es = _ds_es([".ds-logs-x-2025.02.24-000003", ".ds-logs-x-2025.03.24-000004"])
-    with pytest.raises(ValueError, match="yazılan indeks"):
+    with pytest.raises(ValueError, match="current write index"):
         _delete_with(es, ".ds-logs-x-2025.03.24-000004", indices="logs-x")
-    with pytest.raises(ValueError, match="deseniyle eşleşmiyor"):
+    with pytest.raises(ValueError, match="does not match this source"):
         _delete_with(es, ".ds-logs-other-2025.02.24-000001", indices="logs-x")
-    with pytest.raises(ValueError, match="geçersiz"):
+    with pytest.raises(ValueError, match="invalid index name"):
         _delete_with(es, "logs-*", indices="logs-x")
     es.indices.delete.assert_not_called()

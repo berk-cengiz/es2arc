@@ -1,11 +1,11 @@
-"""Bir (tenant, kaynak, gün) birimini ES'ten okuyup arşive yazar, manifest üretir ve doğrular.
+"""Reads one (tenant, source, day) unit from ES, writes it to the archive, builds the manifest and verifies it.
 
-Hız: gün `parallel_slices` zaman penceresine bölünür (saatlik kayıt sayılarına göre dengeli),
-her pencere aynı PIT ile ayrı süreçte okunur. (ES "slice" shard'a göre böldüğünden az shard'lı
-indekslerde işe yaramıyor.)
-Her dilim içinde ES'ten sonraki sayfa arka planda istenirken önceki sayfa dönüştürülür, Parquet
-dosyası da arka planda sıkıştırılıp yüklenir. Belgeleri nota çevirme varsayılan olarak
-recompact aşamasına bırakılır (blobs.when).
+Speed: the day is split into `parallel_slices` time windows (balanced by hourly record counts),
+each window is read in its own process with the same PIT. (ES "slice" splits by shard, so it
+does not help on indices with few shards.)
+Within each slice the next ES page is requested in the background while the previous page is
+transformed, and the Parquet file is compressed and uploaded in the background too. Turning
+documents into notes is left to the recompact stage by default (blobs.when).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any, Callable
 from . import __version__, catalog, storage
 from .blobs import BlobNoter
 from .config import SourceConfig, TenantConfig
+from .i18n import _
 from .es_source import (Pacer, close_pit, count_day, day_query, estimate_es_bytes, hourly_counts,
                         iter_day_batches, make_client, open_pit, prefetch, split_day)
 from .profiles import resolve_mapping
@@ -52,7 +53,7 @@ def make_noter(source: SourceConfig) -> BlobNoter | None:
 
 
 def blob_section(source: SourceConfig, noter: BlobNoter | None, stats: dict | None = None) -> dict:
-    """Manifest'in belge bölümü. `applied`: belgeler bu nesilde nota çevrildi mi."""
+    """Blob section of the manifest. `applied`: whether documents were turned into notes in this generation."""
     section: dict[str, Any] = {"policy": source.blobs.model_dump(),
                                "applied": noter is not None or stats is not None}
     if stats is not None:
@@ -63,18 +64,18 @@ def blob_section(source: SourceConfig, noter: BlobNoter | None, stats: dict | No
 
 
 def export_noter(source: SourceConfig) -> BlobNoter | None:
-    """Aktarım sırasında kullanılacak not çevirici (blobs.when=recompact ise yok)."""
+    """Noter to use during export (none if blobs.when=recompact)."""
     return make_noter(source) if source.blobs.when == "export" else None
 
 
 class SliceError(RuntimeError):
-    """Dilim sürecindeki hata. Asıl istisna (ör. elasticsearch ApiError) süreçler arasında
-    pickle ile geri yüklenemeyebiliyor; o zaman havuzun sonuç iş parçacığı ölür ve iş sonsuza
-    kadar bekler. Bu yüzden ana sürece hep düz metin taşıyan bu hata gider."""
+    """Error in a slice process. The original exception (e.g. elasticsearch ApiError) may not
+    unpickle across processes; then the pool's result thread dies and the job waits forever.
+    So the main process always gets this error, which carries plain text only."""
 
 
 def _slice_worker_init(level: int) -> None:
-    """spawn ile açılan dilim süreçlerinde log ayarı yok; uyarılar (429 vb.) konteyner loguna düşsün."""
+    """Slice processes started with spawn have no logging setup; make warnings (429 etc.) reach the container log."""
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
@@ -82,18 +83,19 @@ def _export_slice_safe(job: dict) -> dict:
     try:
         return _export_slice(job)
     except BaseException as exc:
-        log.exception("dilim %s hata verdi", job.get("slice_id"))
-        raise SliceError(f"dilim {job.get('slice_id')}: {type(exc).__name__}: {exc}") from None
+        log.exception("slice %s failed", job.get("slice_id"))
+        raise SliceError(_("slice {slice}: {kind}: {error}", slice=job.get("slice_id"),
+                            kind=type(exc).__name__, error=exc)) from None
 
 
 def _export_slice(job: dict) -> dict:
-    """Bir dilimi okuyup Parquet dosyalarını yazar. Ayrı süreçte de çalışır (argümanlar düz veri)."""
+    """Reads one slice and writes its Parquet files. Also runs in a separate process (arguments are plain data)."""
     tenant = TenantConfig.model_validate(job["tenant"])
     source = SourceConfig.model_validate(job["source"])
     day = dt.date.fromisoformat(job["day"])
     progress_q = job.get("progress_q")
-    on_batch = job.get("on_batch")  # aynı süreçte çalışırken doğrudan geri çağırma
-    mapping = resolve_mapping(source.profile, source.fields)  # manifest'e yazılır
+    on_batch = job.get("on_batch")  # direct callback when running in the same process
+    mapping = resolve_mapping(source.profile, source.fields)  # written to the manifest
     es = make_client(source)
     s3 = storage.open_fs(tenant.storage)
     writer = DayWriter(s3, storage.day_dir(tenant.storage, source.name, day),
@@ -139,7 +141,7 @@ def _pool_pids(pool) -> set[int]:
 
 
 def _pool_lost_worker(pool, pids: set[int]) -> bool:
-    """Havuzdaki bir süreç öldü mü (çıkış kodu var ya da Pool onu yenisiyle değiştirdi)?"""
+    """Did a pool process die (it has an exit code, or Pool replaced it with a new one)?"""
     procs = list(getattr(pool, "_pool", []))
     return any(p.exitcode is not None for p in procs) or {p.pid for p in procs} != pids
 
@@ -147,9 +149,9 @@ def _pool_lost_worker(pool, pids: set[int]) -> bool:
 def _read_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, es, zstd_level: int, es_count: int,
               progress: Callable[[int, int], None] | None,
               slice_limit: Callable[[], int] | None = None) -> list[dict]:
-    """Günü dilimlere bölüp okur; dilim sonuçlarını döner. `progress` hata yükseltirse
-    (hemen durdur) tüm dilimler kesilir. `slice_limit` verilirse aynı anda en fazla o kadar dilim
-    okunur (her saniye yeniden sorulur; ör. mesai bitince artar). Başlamış dilim kesilmez."""
+    """Splits the day into slices and reads them; returns the slice results. If `progress` raises
+    (stop now) all slices are cut. If `slice_limit` is given, at most that many slices are read
+    at once (asked again every second; e.g. it grows after business hours). A started slice is not cut."""
     wanted = max(1, min(source.parallel_slices, os.cpu_count() or 1))
     windows = split_day(day, hourly_counts(es, source, day), wanted) if wanted > 1 else [None]
     slices = len(windows)
@@ -168,7 +170,7 @@ def _read_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, es, zstd
                     progress(read, es_count)
             return [_export_slice({**job(0), "on_batch": on_batch})]
 
-        ctx = mp.get_context("spawn")  # iş parçacıklı süreçte fork güvenli değil
+        ctx = mp.get_context("spawn")  # fork is not safe in a multi-threaded process
         with ctx.Manager() as manager:
             q = manager.Queue()
             pool = ctx.Pool(processes=slices, initializer=_slice_worker_init,
@@ -188,25 +190,25 @@ def _read_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, es, zstd
                 pids = _pool_pids(pool)
                 while len(pending) < slices or not all(r.ready() for r in pending):
                     if _pool_lost_worker(pool, pids):
-                        # Ölen dilimin (ör. bellek sınırı/OOM) sonucu hiç gelmez; Pool yerine yenisini
-                        # açar ama işi yeniden çalıştırmaz. Beklemek işi sonsuza dek asılı bırakırdı.
-                        raise RuntimeError("dilim süreci beklenmedik biçimde sonlandı (bellek sınırı/OOM olabilir)")
+                        # A dead slice (e.g. memory limit/OOM) never returns a result; Pool starts a replacement
+                        # but does not rerun the job. Waiting would hang the job forever.
+                        raise RuntimeError(_("slice process ended unexpectedly (possibly memory limit/OOM)"))
                     try:
                         sid, read, _slow = q.get(timeout=1)
                         done_by_slice[sid] = read
                     except queue.Empty:
                         pass
                     if any(r.ready() and not r.successful() for r in pending):
-                        break  # bir dilim hata verdi: kalanları başlatma, hata aşağıda yükselir
+                        break  # a slice failed: do not start the rest, the error is raised below
                     launch()
                     now = time.monotonic()
                     if progress and now - last >= 1:
                         last = now
-                        progress(sum(done_by_slice), es_count)  # TaskAborted burada yükselebilir
+                        progress(sum(done_by_slice), es_count)  # TaskAborted may be raised here
                 for r in pending:
                     if r.ready() and not r.successful():
-                        r.get()  # hatalı dilimin hatası (diğerlerini beklemeden)
-                results = [r.get() for r in pending]  # bir dilimde hata varsa burada yükselir
+                        r.get()  # the failed slice's error (without waiting for the others)
+                results = [r.get() for r in pending]  # raised here if a slice failed
                 pool.close()
                 return results
             except BaseException:
@@ -224,13 +226,13 @@ def export_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
                slice_limit: Callable[[], int] | None = None) -> ExportResult:
     today = dt.datetime.now(dt.timezone.utc).date()
     if day >= today:
-        raise ValueError(f"{day} henüz tamamlanmamış bir gün (UTC); yalnızca geçmiş günler arşivlenir")
+        raise ValueError(_("{day} is not a complete day yet (UTC); only past days are archived", day=day))
 
     existing = catalog.get_job(tenant.id, source.name, day)
     if existing and existing.get("locked_until") and existing["locked_until"] > dt.datetime.now(dt.timezone.utc):
         return ExportResult(day=day, status=existing["status"], es_count=existing["es_count"] or 0,
                             rows=existing["rows_written"] or 0, bytes=existing["bytes_written"] or 0,
-                            skipped=True, error=f"gün kilitli (WORM, {existing['locked_until']:%Y-%m-%d} tarihine kadar)")
+                            skipped=True, error=_("day is locked (WORM, until {until:%Y-%m-%d})", until=existing["locked_until"]))
     if existing and existing["status"] in ("verified", "empty") and not force:
         return ExportResult(day=day, status=existing["status"], es_count=existing["es_count"] or 0,
                             rows=existing["rows_written"] or 0, bytes=existing["bytes_written"] or 0,
@@ -245,18 +247,18 @@ def export_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
 
     job_id = catalog.start_job(tenant.id, source.name, day)
     try:
-        # Yeniden çalıştırmada eski/yarım dosyalar temizlenir; işlem idempotent'tir.
-        # Sürümlü (Object Lock) bucket'ta eski sürümler de silinir, yoksa yer boşalmaz.
+        # On a rerun old/partial files are cleaned up; the operation is idempotent.
+        # In a versioned (Object Lock) bucket old versions are deleted too, otherwise no space is freed.
         storage.purge(tenant.storage, remote_dir + "/")
 
         es_count = count_day(es, source, day)
         es_bytes = estimate_es_bytes(es, source, day) if es_count else 0
         if es_count:
             from .restore import save_day_index_meta
-            try:  # geri yazmada indeksi aynı eşlemeyle kurmak için (silmeden önce de denenir)
+            try:  # to recreate the index with the same mapping on restore (also tried before deletion)
                 save_day_index_meta(es, tenant, source, day)
             except Exception as exc:
-                log.warning("indeks eşlemesi arşive yazılamadı: %s", exc)
+                log.warning("could not write index mapping to the archive: %s", exc)
         started = time.monotonic()
         parts = _read_day(tenant, source, day, es, zstd_level, es_count, progress, slice_limit) if es_count else []
         files = sorted((f for p in parts for f in p["files"]), key=lambda f: f["name"])
@@ -296,7 +298,7 @@ def export_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
         storage.write_json(s3, manifest_path, manifest)
 
         if rows != es_count:
-            raise RuntimeError(f"kayıt sayısı uyuşmuyor: ES={es_count}, arşiv={rows}")
+            raise RuntimeError(_("record count mismatch: ES={es}, archive={archive}", es=es_count, archive=rows))
 
         catalog.finish_job(job_id, status="written", es_count=es_count, rows_written=rows,
                            bytes_written=total_bytes, manifest_path=manifest_path, files=files)
@@ -304,13 +306,13 @@ def export_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
 
         problems = verify_day(tenant, source, day, s3=s3)
         if problems:
-            raise RuntimeError("doğrulama başarısız: " + "; ".join(problems))
+            raise RuntimeError(_("verification failed: {problems}", problems="; ".join(problems)))
         status = "verified" if es_count else "empty"
         catalog.set_job_status(job_id, status)
         return ExportResult(day=day, status=status, es_count=es_count, rows=rows,
                             bytes=total_bytes, files=len(files), slowdowns=slowdowns)
     except Exception as exc:
-        log.exception("export başarısız: %s/%s %s", tenant.id, source.name, day)
+        log.exception("export failed: %s/%s %s", tenant.id, source.name, day)
         catalog.set_job_status(job_id, "failed", error=str(exc))
         return ExportResult(day=day, status="failed", error=str(exc))
     finally:

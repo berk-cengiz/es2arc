@@ -1,6 +1,6 @@
-"""S3 uyumlu depolama (MinIO, AWS S3) erişimi ve arşiv yol düzeni.
+"""Access to S3-compatible storage (MinIO, AWS S3) and the archive path layout.
 
-Düzen: <bucket>/<prefix>/source=<kaynak>/date=<YYYY-MM-DD>/part-00000.parquet
+Layout: <bucket>/<prefix>/source=<source>/date=<YYYY-MM-DD>/part-00000.parquet
                                                          /_manifest.json
 """
 
@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from pyarrow import fs
 
 from .config import StorageConfig
+from .i18n import _
 
 MANIFEST_NAME = "_manifest.json"
 
@@ -33,7 +34,7 @@ def open_fs(storage: StorageConfig) -> fs.S3FileSystem:
 
 
 def client(storage: StorageConfig):
-    """boto3 S3 istemcisi: Object Lock ve sürüm silme gibi pyarrow'da olmayan işlemler için."""
+    """boto3 S3 client: for operations pyarrow lacks, such as Object Lock and deleting versions."""
     import boto3
     from botocore.config import Config
 
@@ -49,13 +50,13 @@ def client(storage: StorageConfig):
 
 
 def split_path(path: str) -> tuple[str, str]:
-    """`bucket/anahtar` -> (bucket, anahtar)."""
+    """`bucket/key` -> (bucket, key)."""
     bucket, _, key = path.partition("/")
     return bucket, key
 
 
 def ensure_bucket(s3: fs.S3FileSystem, storage: StorageConfig, *, object_lock: bool = False) -> None:
-    """Bucket yoksa oluşturur. Object Lock yalnızca oluştururken açılabilir (sürümleme de açılır)."""
+    """Creates the bucket if missing. Object Lock can only be enabled at creation (versioning is enabled too)."""
     if s3.get_file_info(storage.bucket).type != fs.FileType.NotFound:
         return
     if object_lock:
@@ -77,9 +78,9 @@ def object_lock_enabled(storage: StorageConfig) -> bool:
 
 
 def purge(storage: StorageConfig, path: str) -> int:
-    """`path` önekiyle başlayan nesnelerin TÜM sürümlerini siler (sürümlü bucket'ta yer açılsın diye).
+    """Deletes ALL versions of objects whose key starts with `path` (so space is freed in a versioned bucket).
 
-    Kilitli bir sürüm varsa S3 reddeder ve hata yükseltilir; kilitli veri silinmez.
+    If a version is locked, S3 refuses and an error is raised; locked data is not deleted.
     """
     bucket, prefix = split_path(path)
     c = client(storage)
@@ -92,13 +93,14 @@ def purge(storage: StorageConfig, path: str) -> int:
             errors = resp.get("Errors", [])
             if errors:
                 e = errors[0]
-                raise RuntimeError(f"silinemedi ({len(errors)} nesne): {e.get('Key')}: {e.get('Message')}")
+                raise RuntimeError(_("could not delete ({n} objects): {key}: {message}",
+                                     n=len(errors), key=e.get("Key"), message=e.get("Message")))
             deleted += len(objs[i:i + 1000])
     return deleted
 
 
 def purge_noncurrent(storage: StorageConfig, path: str) -> int:
-    """Nesnenin güncel olmayan (eski) sürümlerini siler; güncel sürüme dokunmaz."""
+    """Deletes the non-current (old) versions of an object; does not touch the current version."""
     bucket, key = split_path(path)
     c = client(storage)
     old = [{"Key": v["Key"], "VersionId": v["VersionId"]}
@@ -123,7 +125,7 @@ def day_dir(storage: StorageConfig, source_name: str, day: dt.date) -> str:
 
 
 def index_meta_path(storage: StorageConfig, source_name: str, index: str) -> str:
-    """ES indeksinin eşleme/ayar/alias kaydı (geri yazmada indeksi aynı şekilde kurmak için)."""
+    """Mapping/settings/alias record of an ES index (to recreate the index the same way on restore)."""
     return f"{storage.base_path()}/source={source_name}/_es_indices/{index}.json"
 
 

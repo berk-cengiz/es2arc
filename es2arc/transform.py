@@ -1,17 +1,18 @@
-"""ES hit'lerini çekirdek şemaya dönüştürür.
+"""Converts ES hits to the core schema.
 
-Çekirdek kolonlara çıkarılan alanlar `_source`'tan silinir, kalan her şey `raw` kolonunda
-JSON olarak saklanır. Böylece tekrar eden alanlar iki kez saklanmaz; orijinal doküman manifest'teki
-eşleme ile yeniden kurulur (bkz. es2arc/restore.py).
+Fields extracted into core columns are removed from `_source`; everything else is stored as JSON
+in the `raw` column. So repeated fields are not stored twice; the original document is rebuilt
+with the mapping in the manifest (see es2arc/restore.py).
 
-Şema 2 (kayıpsız): bir alan `_source`'tan yalnız birebir geri kurulabiliyorsa taşınır:
-  - zaman alanı: değeri `format_ts(ts)` ile aynı metinse (ör. "+03:00" ofsetli ya da 7 haneli
-    kesirli değer raw'da kalır, ts kolonu yine dolar)
-  - ana kolonlar: profildeki İLK aday yoldan, iç içe (noktalı düz anahtar değil) ve doğal tipte
-    (status için int, diğerleri için str) ise. Aksi halde değer kolona kopyalanır, raw'da da kalır
-    ve kolon adı raw'daki `COPIED_KEY` listesine yazılır; geri kurma o kolonu tekrar eklemez.
-Şema 1'de alan hangi aday yoldan/tipten gelirse gelsin taşınıyordu; zaman milisaniyeye ve UTC'ye
-indirgeniyordu.
+Schema 2 (lossless): a field is moved out of `_source` only if it can be rebuilt exactly:
+  - timestamp field: if its value is the same text as `format_ts(ts)` (e.g. a value with a "+03:00"
+    offset or 7-digit fraction stays in raw; the ts column is still filled)
+  - core columns: if from the FIRST candidate path in the profile, nested (not a dotted flat key) and
+    of the native type (int for status, str for the others). Otherwise the value is copied to the
+    column, also stays in raw, and the column name is written to the `COPIED_KEY` list in raw;
+    rebuilding does not add that column again.
+In schema 1 the field was moved whatever candidate path/type it came from; the time was reduced
+to milliseconds and UTC.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from .profiles import CORE_FIELDS
 
 SCHEMA_VERSION = 2
 
-# raw JSON'da: kolona kopyalanan (taşınmayan) ana kolonların listesi
+# In the raw JSON: list of core columns that were copied to a column (not moved)
 COPIED_KEY = "_es2arc_copied"
 
 ARROW_SCHEMA = pa.schema([
@@ -47,7 +48,7 @@ _SCALARS = (str, int, float, bool)
 
 
 def _find(obj: dict, parts: list[str]) -> tuple[dict, str] | None:
-    """Yolu çözer, (değeri tutan dict, anahtar) döner. Düz ve iç içe anahtarları birlikte destekler."""
+    """Resolves the path, returns (dict holding the value, key). Supports flat and nested keys together."""
     for i in range(len(parts), 0, -1):
         key = ".".join(parts[:i])
         if key not in obj:
@@ -64,7 +65,7 @@ def _find(obj: dict, parts: list[str]) -> tuple[dict, str] | None:
 
 
 def _nested(obj: dict, parts: list[str]) -> tuple[dict, str] | None:
-    """Yalnız iç içe (noktalı düz anahtar olmadan) çözer; geri kurma da alanı böyle yazar."""
+    """Resolves only nested keys (no dotted flat keys); rebuilding writes the field this way too."""
     for p in parts[:-1]:
         obj = obj.get(p)
         if not isinstance(obj, dict):
@@ -77,12 +78,12 @@ def _same(a: tuple[dict, str] | None, b: tuple[dict, str]) -> bool:
 
 
 def format_ts(ts: dt.datetime) -> str:
-    """Zaman kolonunun kanonik metni; geri kurmada raw'da özgün değer yoksa bu yazılır."""
+    """Canonical text of the time column; written on rebuild when raw has no original value."""
     return ts.astimezone(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _prune_empty(obj: dict, parts: list[str]) -> None:
-    """Silinen alandan geriye kalan boş üst dict'leri temizler."""
+    """Removes empty parent dicts left over from a deleted field."""
     for i in range(len(parts), 0, -1):
         key = ".".join(parts[:i])
         child = obj.get(key)
@@ -115,9 +116,9 @@ def _native(col: str, value: Any) -> bool:
 
 
 def extract(source: dict, mapping: dict[str, list[str]], copied: list[str] | None = None) -> dict[str, Any]:
-    """`source`'u yerinde değiştirir: birebir geri kurulabilen alanları çıkarır ve çekirdek
-    değerleri döner. Geri kurulamayacak olanlar (ikincil aday yol, noktalı anahtar, farklı tip)
-    raw'da kalır ve kolon adları `copied` listesine eklenir."""
+    """Modifies `source` in place: removes fields that can be rebuilt exactly and returns the core
+    values. Those that cannot be rebuilt (secondary candidate path, dotted key, different type)
+    stay in raw and their column names are added to the `copied` list."""
     out: dict[str, Any] = {}
     for col in CORE_FIELDS:
         out[col] = None
@@ -129,7 +130,7 @@ def extract(source: dict, mapping: dict[str, list[str]], copied: list[str] | Non
             holder, key = found
             value = _coerce(col, holder[key])
             if value is None:
-                continue  # tip uymadı; alan raw'da kalsın
+                continue  # type did not match; keep the field in raw
             out[col] = value
             if i == 0 and _native(col, holder[key]) and _same(_nested(source, parts), found):
                 del holder[key]
@@ -158,7 +159,7 @@ def parse_ts(value: Any) -> dt.datetime | None:
 
 
 def dumps(obj: Any) -> str:
-    """Kompakt JSON (orjson; 64 bitten büyük tamsayı gibi uç durumlarda standart json)."""
+    """Compact JSON (orjson; standard json for edge cases such as integers larger than 64 bits)."""
     try:
         return orjson.dumps(obj, default=str).decode()
     except TypeError:
@@ -170,7 +171,7 @@ def hit_to_row(hit: dict, mapping: dict[str, list[str]], timestamp_field: str,
     source = hit.get("_source") or {}
     if noter is not None:
         source = noter.obj(source)
-    # PIT sorgusu zaman alanına göre sıralı; ES sıralama değerini epoch ms olarak verir.
+    # The PIT query is sorted by the time field; ES gives the sort value as epoch ms.
     sort = hit.get("sort") or []
     ts = parse_ts(sort[0]) if sort else None
     ts_parts = timestamp_field.split(".")
@@ -179,7 +180,7 @@ def hit_to_row(hit: dict, mapping: dict[str, list[str]], timestamp_field: str,
         holder, key = found
         if ts is None:
             ts = parse_ts(holder[key])
-        # Yalnız kanonik metinse taşınır; aksi halde özgün yazım (ofset, 7 hane) raw'da kalır.
+        # Moved only if it is the canonical text; otherwise the original form (offset, 7 digits) stays in raw.
         if ts is not None and holder[key] == format_ts(ts) and _same(_nested(source, ts_parts), found):
             del holder[key]
             _prune_empty(source, ts_parts)

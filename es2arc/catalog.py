@@ -1,4 +1,4 @@
-"""PostgreSQL katalog: tenant tanımları, export işleri, arşiv dosyaları, arama kaydı."""
+"""PostgreSQL catalog: tenant definitions, export jobs, archive files, search audit."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .config import SourceConfig, TenantConfig, database_url
+from .i18n import _
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
@@ -95,7 +96,7 @@ CREATE TABLE IF NOT EXISTS search_audit (
 );
 CREATE INDEX IF NOT EXISTS search_audit_at ON search_audit (at DESC);
 
--- Web arayüzü: uygulama içi kullanıcılar ve oturumlar (bkz. es2arc/accounts.py)
+-- Web UI: in-app users and sessions (see es2arc/accounts.py)
 CREATE TABLE IF NOT EXISTS users (
     username      text PRIMARY KEY,
     password_hash text NOT NULL,
@@ -112,7 +113,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  timestamptz NOT NULL
 );
 
--- Yönetim işlemleri kaydı (kullanıcı, tenant, iş başlatma...)
+-- Admin activity log (users, tenants, starting tasks...)
 CREATE TABLE IF NOT EXISTS activity_log (
     id      bigserial PRIMARY KEY,
     at      timestamptz NOT NULL DEFAULT now(),
@@ -122,7 +123,7 @@ CREATE TABLE IF NOT EXISTS activity_log (
 );
 CREATE INDEX IF NOT EXISTS activity_log_at ON activity_log (at DESC);
 
--- Arka plan işleri: export / recompact / verify (bkz. es2arc/tasks.py)
+-- Background tasks: export / recompact / verify (see es2arc/tasks.py)
 CREATE TABLE IF NOT EXISTS tasks (
     id               bigserial PRIMARY KEY,
     kind             text NOT NULL CHECK (kind IN ('export', 'recompact', 'verify')),
@@ -145,12 +146,12 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status, id);
 
--- Sonradan eklenen alanlar (mevcut kurulumlar için)
+-- Columns added later (for existing installations)
 ALTER TABLE export_jobs ADD COLUMN IF NOT EXISTS locked_until timestamptz;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS notes text NOT NULL DEFAULT '';
--- O günün ES'te kapladığı yer (indeksin ortalama belge boyutundan tahmin; sıkıştırma oranı için)
+-- Space the day takes in ES (estimated from the index's average document size; for the compression ratio)
 ALTER TABLE export_jobs ADD COLUMN IF NOT EXISTS es_bytes_est bigint;
--- Saklama süresi dolup arşivden silinen gün (status = 'expired')
+-- Day deleted from the archive after its retention ended (status = 'expired')
 ALTER TABLE export_jobs ADD COLUMN IF NOT EXISTS expired_at timestamptz;
 ALTER TABLE search_audit ADD COLUMN IF NOT EXISTS duration_ms integer;
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_kind_check;
@@ -169,7 +170,7 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_by text
 );
 
--- ES bakımı: indekslerin gün kapsamı (önbellek) ve silinen indeksler
+-- ES maintenance: day coverage of indices (cache) and deleted indices
 CREATE TABLE IF NOT EXISTS es_indices (
     tenant_id   text NOT NULL,
     source_name text NOT NULL,
@@ -210,7 +211,7 @@ CREATE TABLE IF NOT EXISTS workers (
     current_task bigint
 );
 
--- Konteyner başına bellek / CPU örnekleri (5 dk'da bir; 90 gün tutulur)
+-- Memory / CPU samples per container (every 5 min; kept for 90 days)
 CREATE TABLE IF NOT EXISTS resource_samples (
     at          timestamptz NOT NULL DEFAULT now(),
     role        text NOT NULL,
@@ -221,7 +222,7 @@ CREATE TABLE IF NOT EXISTS resource_samples (
 );
 CREATE INDEX IF NOT EXISTS resource_samples_at ON resource_samples (at);
 
--- Arayüzden girilen ES şifreleri / API anahtarları (AES-GCM; anahtar ES2ARC_SECRET_KEY, bkz. secrets.py)
+-- ES passwords / API keys entered in the UI (AES-GCM; key ES2ARC_SECRET_KEY, see secrets.py)
 CREATE TABLE IF NOT EXISTS secrets (
     name        text PRIMARY KEY,
     nonce       bytea NOT NULL,
@@ -238,7 +239,7 @@ _shared = threading.local()
 @contextmanager
 def connect() -> Iterator[psycopg.Connection]:
     conn = getattr(_shared, "conn", None)
-    if conn is not None:  # shared_connection() bloğu içindeyiz: aynı bağlantı kullanılır
+    if conn is not None:  # inside a shared_connection() block: reuse the same connection
         yield conn
         return
     with psycopg.connect(database_url(), row_factory=dict_row) as conn:
@@ -247,11 +248,11 @@ def connect() -> Iterator[psycopg.Connection]:
 
 @contextmanager
 def shared_connection() -> Iterator[None]:
-    """Blok boyunca bu iş parçacığındaki tüm `connect()` çağrıları tek bağlantıyı paylaşır.
+    """For the duration of the block, all `connect()` calls in this thread share one connection.
 
-    Çok sayıda küçük sorgu yapan okuma ağırlıklı işler (ör. açılış sayfası) için: her sorguda yeni
-    bağlantı açma maliyeti (~25 ms) ortadan kalkar. Bağlantı autocommit'tir: her ifade kendi başına
-    işlenir, `conn.transaction()` blokları yine atomik çalışır; bir sorgunun hatası sonrakileri bozmaz."""
+    For read-heavy work with many small queries (e.g. the home page): removes the cost of opening a
+    new connection per query (~25 ms). The connection is autocommit: each statement is committed on its
+    own, `conn.transaction()` blocks are still atomic; an error in one query does not break later ones."""
     if getattr(_shared, "conn", None) is not None:
         yield
         return
@@ -264,7 +265,7 @@ def shared_connection() -> Iterator[None]:
 
 
 def wait_ready(timeout: float = 300, interval: float = 3) -> None:
-    """Veritabanı bağlantı kabul edene kadar bekler (sunucu açılışında PostgreSQL es2arc'tan geç kalkabilir)."""
+    """Waits until the database accepts connections (at server boot PostgreSQL may come up after es2arc)."""
     import logging
     import time
     deadline = time.monotonic() + timeout
@@ -274,27 +275,27 @@ def wait_ready(timeout: float = 300, interval: float = 3) -> None:
             with psycopg.connect(database_url(), connect_timeout=5) as conn:
                 conn.execute("SELECT 1")
             if warned:
-                logging.getLogger(__name__).warning("veritabanına bağlanıldı")
+                logging.getLogger(__name__).warning("connected to the database")
             return
         except psycopg.OperationalError as exc:
             if time.monotonic() > deadline:
                 raise
             if not warned:
-                logging.getLogger(__name__).warning("veritabanı bekleniyor: %s", str(exc).splitlines()[0])
+                logging.getLogger(__name__).warning("waiting for the database: %s", str(exc).splitlines()[0])
                 warned = True
             time.sleep(interval)
 
 
 def init_schema() -> None:
-    """Şemayı oluşturur / günceller (yalnız IF NOT EXISTS adımları; tekrar çalıştırmak güvenli).
-    Web, worker'lar ve zamanlayıcı açılışta çağırır; aynı anda başlayan süreçler kilitle sıraya girer."""
+    """Creates / updates the schema (IF NOT EXISTS steps only; safe to rerun).
+    Web, workers and the scheduler call it at startup; processes starting together are serialized by a lock."""
     with connect() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('es2arc-schema'))")
         conn.execute(SCHEMA)
 
 
 def upsert_tenant(t: TenantConfig) -> None:
-    """Tenant'ı ve kaynaklarını yazar. YAML'dan çıkarılan kaynaklar silinmez (iş geçmişi korunur)."""
+    """Writes the tenant and its sources. Sources removed from the YAML are not deleted (job history is kept)."""
     with connect() as conn, conn.transaction():
         conn.execute(
             """
@@ -321,7 +322,7 @@ def get_tenant(tenant_id: str) -> TenantConfig:
     with connect() as conn:
         row = conn.execute("SELECT * FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
         if not row:
-            raise KeyError(f"tenant bulunamadı: {tenant_id}")
+            raise KeyError(_("tenant not found: {tenant_id}", tenant_id=tenant_id))
         sources = conn.execute(
             "SELECT config FROM sources WHERE tenant_id = %s ORDER BY name", (tenant_id,)
         ).fetchall()
@@ -358,7 +359,7 @@ def get_job(tenant_id: str, source_name: str, day: dt.date) -> dict | None:
 
 
 def start_job(tenant_id: str, source_name: str, day: dt.date) -> int:
-    """Aynı gün için önceki işi sıfırlayıp 'running' durumuna alır."""
+    """Resets the previous job for the same day and sets it to 'running'."""
     with connect() as conn, conn.transaction():
         row = conn.execute(
             """
@@ -402,7 +403,7 @@ def finish_job(job_id: int, *, status: str, es_count: int | None = None,
 
 
 def replace_files(job_id: int, files: list[dict]) -> None:
-    """recompact sonrası işin dosya listesini ve toplam boyutunu yenileriyle değiştirir."""
+    """After recompact, replaces the job's file list and total size with the new ones."""
     with connect() as conn, conn.transaction():
         conn.execute("DELETE FROM archive_files WHERE job_id = %s", (job_id,))
         for f in files:
@@ -428,7 +429,7 @@ def set_job_lock(job_id: int, until) -> None:
 
 
 def mark_expired(job_id: int) -> None:
-    """Saklama süresi dolup dosyaları silinen gün: iz kalır (kayıt/bayt), dosya listesi ve arama indeksi kaydı gider."""
+    """Day whose files were deleted after retention ended: a trace stays (records/bytes), the file list and search index entry go."""
     with connect() as conn:
         job = conn.execute("UPDATE export_jobs SET status='expired', expired_at=now() WHERE id=%s "
                            "RETURNING tenant_id, source_name, day", (job_id,)).fetchone()
@@ -529,7 +530,7 @@ def jobs_between(tenant_id: str, source_name: str | None, date_from: dt.date,
 
 
 def archive_summary() -> list[dict]:
-    """Tenant + kaynak bazında arşiv özeti (durum ekranı için)."""
+    """Archive summary per tenant + source (for the status screen)."""
     with connect() as conn:
         return conn.execute(
             """
@@ -539,8 +540,8 @@ def archive_summary() -> list[dict]:
                    count(j.id) FILTER (WHERE j.status = 'failed')   AS failed_days,
                    count(j.id) FILTER (WHERE j.status IN ('running', 'written')) AS running_days,
                    count(j.id) FILTER (WHERE j.locked_until > now()) AS locked_days,
-                   -- Boş günler (ES'te veri yok) aralığa girmez; yoksa her gece denenen "dün"
-                   -- son günü bugüne çeker.
+                   -- Empty days (no data in ES) are not part of the range; otherwise "yesterday",
+                   -- tried every night, would pull the last day up to today.
                    min(j.day) FILTER (WHERE j.status = 'verified') AS first_day,
                    max(j.day) FILTER (WHERE j.status = 'verified') AS last_day,
                    coalesce(sum(j.rows_written), 0)::bigint  AS rows,
@@ -554,7 +555,7 @@ def archive_summary() -> list[dict]:
 
 
 def archive_bounds(tenant_id: str, source_name: str | None = None) -> dict:
-    """Aranabilir (doğrulanmış) günlerin ilk / son günü ve sayısı."""
+    """First / last day and count of searchable (verified) days."""
     with connect() as conn:
         return conn.execute(
             """
@@ -582,7 +583,7 @@ def audit_search(actor: str, tenant_id: str, query: str,
 
 def archived_days(tenant_id: str, source_name: str | None, date_from: dt.date,
                   date_to: dt.date) -> list[tuple[str, dt.date]]:
-    """Aralıktaki doğrulanmış (aranabilir) günler: (kaynak, gün), tarih sırasıyla."""
+    """Verified (searchable) days in the range: (source, day), in date order."""
     with connect() as conn:
         rows = conn.execute(
             """

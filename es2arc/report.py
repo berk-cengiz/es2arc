@@ -1,8 +1,8 @@
-"""Aylık bütünlük raporu: bir kaynağın ayındaki her gün için arşiv, doğrulama ve WORM kilidi durumu.
+"""Monthly integrity report: archive, verification and WORM lock status for each day of a source's month.
 
-Denetimde "bu ayın logları eksiksiz, değiştirilemez biçimde saklanıyor mu?" sorusunun kanıtı:
-ES'teki kayıt sayısı ile arşivdeki sayı, dosya sayısı/boyutu, son doğrulama ve SHA-256 ile
-derin doğrulama zamanı, kilit modu ve bitiş tarihi.
+Evidence for the audit question "are this month's logs stored completely and immutably?":
+record count in ES vs. in the archive, file count/size, last verification and SHA-256
+deep verification time, lock mode and expiry date.
 """
 
 from __future__ import annotations
@@ -12,13 +12,14 @@ import datetime as dt
 
 from . import catalog, storage
 from .config import SourceConfig, TenantConfig
+from .i18n import _
 
 COLUMNS = ["day", "state", "es_count", "rows", "rows_match", "files", "bytes", "generation", "zstd",
            "lock_mode", "locked_until", "verified_at", "deep_verified_at", "deep_result", "error"]
 
 
 def _deep_verifications(tenant_id: str, source_name: str, first: dt.date, last: dt.date) -> dict[str, tuple]:
-    """Gün → (zaman, sonuç) — SHA-256 ile yapılan en son derin doğrulama."""
+    """Day → (time, result) — the latest deep verification with SHA-256."""
     out: dict[str, tuple] = {}
     with catalog.connect() as conn:
         rows = conn.execute(
@@ -44,13 +45,13 @@ def integrity(tenant: TenantConfig, source: SourceConfig, month: str) -> dict:
         jobs = {j["day"]: j for j in conn.execute(
             "SELECT * FROM export_jobs WHERE tenant_id=%s AND source_name=%s AND day BETWEEN %s AND %s",
             (tenant.id, source.name, first, last)).fetchall()}
-        # ES bakımı önbelleği: ES'te verisi olup henüz arşivlenmemiş günleri de göstermek için
+        # ES maintenance cache: to also show days with data in ES that are not archived yet
         es_days: dict[str, int] = {}
         for r in conn.execute("SELECT days FROM es_indices WHERE tenant_id=%s AND source_name=%s",
                               (tenant.id, source.name)).fetchall():
             for d, n in (r["days"] or {}).items():
                 es_days[d] = es_days.get(d, 0) + n
-    # ES bakımı önbelleği bu ayı hiç kapsamıyorsa "ES'te veri yok" denemez: durum bilinmiyor
+    # If the ES maintenance cache does not cover this month at all, we cannot say "no data in ES": status unknown
     es_known = any(first.isoformat() <= d <= last.isoformat() for d in es_days)
     deep = _deep_verifications(tenant.id, source.name, first, last)
     fs = storage.open_fs(tenant.storage)
@@ -65,8 +66,8 @@ def integrity(tenant: TenantConfig, source: SourceConfig, month: str) -> dict:
         if j and j["status"] == "verified" and j["manifest_path"]:
             try:
                 m = storage.read_json(fs, j["manifest_path"])
-            except Exception:  # manifest okunamazsa satır yine de çıkar, hata sütununda görünür
-                m = {"_error": "manifest okunamadı"}
+            except Exception:  # if the manifest cannot be read the row still appears, shown in the error column
+                m = {"_error": _("could not read manifest")}
         es_count = j["es_count"] if j and j["es_count"] is not None else es_days.get(key)
         if j:
             state = j["status"]

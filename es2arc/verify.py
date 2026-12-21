@@ -1,7 +1,7 @@
-"""Arşivlenmiş bir günü manifest'e göre doğrular.
+"""Verifies an archived day against its manifest.
 
-Hızlı mod: dosya var mı, boyutu ve Parquet satır sayısı manifest ile aynı mı.
-Derin mod (--deep): ayrıca dosyayı indirip SHA-256'yı yeniden hesaplar.
+Quick mode: does each file exist, do its size and Parquet row count match the manifest.
+Deep mode (--deep): also downloads the file and recomputes its SHA-256.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pyarrow import fs
 
 from . import storage
 from .config import SourceConfig, TenantConfig
+from .i18n import _
 
 
 def _sha256(s3: fs.S3FileSystem, path: str) -> str:
@@ -26,14 +27,14 @@ def _sha256(s3: fs.S3FileSystem, path: str) -> str:
 
 def verify_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
                deep: bool = False, s3: fs.S3FileSystem | None = None) -> list[str]:
-    """Bulunan sorunların listesini döner; boş liste = doğrulandı."""
+    """Returns the list of problems found; empty list = verified."""
     s3 = s3 or storage.open_fs(tenant.storage)
     remote_dir = storage.day_dir(tenant.storage, source.name, day)
     mpath = storage.manifest_path(tenant.storage, source.name, day)
     problems: list[str] = []
 
     if s3.get_file_info(mpath).type == fs.FileType.NotFound:
-        return [f"manifest yok: {mpath}"]
+        return [_("Manifest missing: {path}", path=mpath)]
     manifest = storage.read_json(s3, mpath)
 
     listed = {
@@ -42,25 +43,28 @@ def verify_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
     }
     expected = {f["name"] for f in manifest["files"]}
     for extra in sorted(listed - expected):
-        problems.append(f"manifest'te olmayan dosya: {extra}")
+        problems.append(_("File not in manifest: {name}", name=extra))
 
     total = 0
     for f in manifest["files"]:
         path = f"{remote_dir}/{f['name']}"
         info = s3.get_file_info(path)
         if info.type == fs.FileType.NotFound:
-            problems.append(f"dosya eksik: {f['name']}")
+            problems.append(_("File missing: {name}", name=f["name"]))
             continue
         if info.size != f["bytes"]:
-            problems.append(f"boyut farklı: {f['name']} ({info.size} != {f['bytes']})")
+            problems.append(_("Size differs: {name} ({actual} != {expected})",
+                               name=f["name"], actual=info.size, expected=f["bytes"]))
         with s3.open_input_file(path) as fh:
             num_rows = pq.ParquetFile(fh).metadata.num_rows
         if num_rows != f["rows"]:
-            problems.append(f"satır sayısı farklı: {f['name']} ({num_rows} != {f['rows']})")
+            problems.append(_("Row count differs: {name} ({actual} != {expected})",
+                               name=f["name"], actual=num_rows, expected=f["rows"]))
         total += num_rows
         if deep and _sha256(s3, path) != f["sha256"]:
-            problems.append(f"SHA-256 farklı: {f['name']}")
+            problems.append(_("SHA-256 differs: {name}", name=f["name"]))
 
     if total != manifest["es_count"]:
-        problems.append(f"toplam satır ES sayısından farklı: {total} != {manifest['es_count']}")
+        problems.append(_("Total rows differ from the ES count: {total} != {expected}",
+                                 total=total, expected=manifest["es_count"]))
     return problems

@@ -33,7 +33,7 @@ Search: DuckDB reads Parquet straight from S3 (web UI, CLI, SQL)
 - **Scheduler.** Archives yesterday every night, then works back through older days; one export per cluster
   at a time; time windows per weekday/weekend.
 - **WORM.** S3 Object Lock (governance or compliance) per tenant.
-- **Web UI** (React + FastAPI, English and Turkish): overview, search with CSV export, archive calendar,
+- **Web UI** (React + FastAPI) and server messages in English and Turkish (`ES2ARC_LANG`): overview, search with CSV export, archive calendar,
   jobs, audit log, tenant/source setup wizard with index discovery, index maintenance, users and roles.
 - **Restore** archived days back into Elasticsearch.
 - **Multi-tenant**: several projects, each with its own bucket, retention and clusters.
@@ -194,7 +194,6 @@ Please report security issues privately — see [SECURITY.md](SECURITY.md).
 - Elasticsearch 7 / OpenSearch support
 - Per-project permissions, LDAP/SSO
 - Per-tenant encryption keys
-- English server-side messages (the UI is already bilingual; job logs and errors are in Turkish)
 
 ## License
 

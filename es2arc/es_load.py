@@ -1,14 +1,15 @@
-"""ES yük izleyici: zamanlayıcı her turda kaynak ES'lerin durumunu ölçer, zamanlanmış aktarımın
-dilim sayısını buna göre seçer. ES zorlanıyorsa tek dilime çekilir, sakinleşince kademeli açılır.
+"""ES load monitor: on every round the scheduler measures the state of the source ES clusters and
+picks the slice count of scheduled exports accordingly. Under stress it drops to one slice; once
+calm it opens up gradually.
 
-Sinyaller:
-- cluster durumu: red ya da ulaşılamıyorsa yeni aktarım başlatılmaz;
-- parent circuit breaker atma sayısının artışı: son STRESS_MINUTES içinde attıysa yoğun;
-- son 3 ölçümün heap ortalaması HEAP_HIGH ve üstüyse yoğun.
+Signals:
+- cluster status: red or unreachable -> no new export starts;
+- increase in parent circuit breaker trips: busy if it tripped within the last STRESS_MINUTES;
+- busy if the average heap of the last 3 samples is HEAP_HIGH or above.
 
-Sayaçlar ES'e gelen bütün istekleri kapsar: ES'i uygulamalar zorluyorsa arşivleme de geri
-çekilir (bilerek; ES zorlanırken arşivleme beklemeli). Mesai saati sınırı (ScheduleConfig.peak_*)
-ayrıca geçerlidir; iki sınırdan küçüğü uygulanır.
+The counters cover all requests to ES: if applications are stressing ES, archiving backs off too
+(on purpose; archiving should wait while ES is under stress). The business-hours limit
+(ScheduleConfig.peak_*) applies as well; the smaller of the two limits wins.
 """
 
 from __future__ import annotations
@@ -16,15 +17,15 @@ from __future__ import annotations
 import datetime as dt
 
 SETTING = "es_load"
-STRESS_MINUTES = 15      # son sigorta atmasından bu kadar sonra yoğunluk biter
-CALM_MINUTES = 30        # sınır bu kadar sakin geçen süre sonunda iki katına çıkar
-HEAP_HIGH = 85           # son 3 ölçümün heap ortalaması (%)
-MAX_CAP = 16             # buna ulaşan sınır kalkar (kaynağın kendi dilim ayarı geçerli)
-EVENT_HOURS = 24         # arayüz için tutulan sigorta atması geçmişi
+STRESS_MINUTES = 15      # busy state ends this long after the last breaker trip
+CALM_MINUTES = 30        # the limit doubles after this much calm time
+HEAP_HIGH = 85           # average heap of the last 3 samples (%)
+MAX_CAP = 16             # a limit reaching this is lifted (the source's own slice setting applies)
+EVENT_HOURS = 24         # breaker trip history kept for the UI
 
 
 def sample(source) -> dict:
-    """ES'in anlık durumu: {status, heap (en yüksek düğüm %), trips (parent breaker toplamı)}."""
+    """Current ES state: {status, heap (highest node %), trips (parent breaker total)}."""
     from .es_source import make_client
 
     es = make_client(source).options(request_timeout=10)
@@ -43,8 +44,8 @@ def _ts(s: str | None) -> dt.datetime | None:
 
 
 def decide(prev: dict | None, s: dict, now: dt.datetime) -> dict:
-    """Önceki durum + yeni ölçüm -> yeni durum. `cap`: en fazla dilim (None = sınır yok),
-    `block`: yeni aktarım başlatılmasın."""
+    """Previous state + new sample -> new state. `cap`: max slices (None = no limit),
+    `block`: do not start new exports."""
     prev = prev or {}
     at = now.isoformat()
     events = [e for e in prev.get("events", []) if now - _ts(e[0]) < dt.timedelta(hours=EVENT_HOURS)]
@@ -52,7 +53,7 @@ def decide(prev: dict | None, s: dict, now: dt.datetime) -> dict:
             "last_trip_at": prev.get("last_trip_at")}
 
     if s.get("status") not in ("green", "yellow"):
-        # red / ulaşılamıyor: yeni iş yok; düzelince tek dilimden başlayıp kademeli açılır
+        # red / unreachable: no new jobs; once recovered, start from one slice and open up gradually
         why = "ES ulaşılamıyor" if s.get("status") == "unreachable" else f"cluster {s.get('status')}"
         return {**base, "status": s.get("status"), "error": s.get("error"), "block": True, "cap": 1,
                 "calm_since": None, "reason": why}

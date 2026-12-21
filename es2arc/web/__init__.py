@@ -1,1 +1,1 @@
-"""es2arc web arayüzü (FastAPI). Çalıştırma: `es2arc web`."""
+"""es2arc web UI (FastAPI). Run with: `es2arc web`."""

@@ -110,7 +110,7 @@ def test_restore_day_writes_same_ids_and_sources(archived_day, monkeypatch):
     assert {a["_op_type"] for a in sent} == {"create"}
     assert sorted((a["_id"], json.dumps(a["_source"], sort_keys=True)) for a in sent) == \
         sorted((str(i), json.dumps(s, sort_keys=True)) for i, s in enumerate(sources))
-    assert any("eşleme kaydı yok" in w for w in r.warnings)
+    assert any("no mapping record" in w for w in r.warnings)
 
 
 def test_restore_creates_index_from_saved_mapping_without_ilm(archived_day, monkeypatch):

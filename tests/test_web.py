@@ -145,7 +145,7 @@ def test_task_lifecycle(client):
     assert client.post(f"/api/tasks/{second}/abort", headers=H).status_code == 409  # bitmiş işte olmaz
     assert tasks.claim_next("test") is None
     log = [e["message"] for e in client.get(f"/api/tasks/{first}").json()["log"]]
-    assert any("oluşturdu" in m for m in log) and any("aldı" in m for m in log)
+    assert any("Created by" in m for m in log) and any("Picked up by" in m for m in log)
 
 
 def test_light_recompact_is_claimed_first(client):
@@ -457,7 +457,7 @@ def test_integrity_report(client):
     assert by["2025-02-06"]["state"] == "no_data"
     assert r["summary"]["not_archived"] == 1 and r["summary"]["failed"] == 1 and not r["summary"]["complete"]
     csv_text = client.post("/api/reports/integrity", headers=H, json={**body, "format": "csv"}).text
-    assert "es2arc bütünlük raporu" in csv_text and "2025-02-05,not_archived,20" in csv_text
+    assert "es2arc integrity report" in csv_text and "2025-02-05,not_archived,20" in csv_text
     assert client.post("/api/reports/integrity", headers=H, json={**body, "month": "2025-13"}).status_code == 422
 
 

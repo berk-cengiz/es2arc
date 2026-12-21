@@ -1,8 +1,8 @@
-"""Katalogda şifreli saklanan gizli bilgiler (arayüzden girilen ES şifreleri / API anahtarları).
+"""Secrets stored encrypted in the catalog (ES passwords / API keys entered in the UI).
 
-Değerler AES-256-GCM ile şifrelenir; anahtar yalnız sunucunun ortamındadır (`ES2ARC_SECRET_KEY`,
-32 baytın base64'ü). Kayıt adı ek doğrulama verisi (AAD) olarak kullanılır: bir kaydın şifreli metni
-başka bir adın altına taşınırsa çözülmez. Değerler hiçbir API yanıtında ve logda yer almaz.
+Values are encrypted with AES-256-GCM; the key lives only in the server's environment (`ES2ARC_SECRET_KEY`,
+base64 of 32 bytes). The record name is used as additional authenticated data (AAD): a record's ciphertext
+does not decrypt if moved under another name. Values never appear in any API response or log.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import os
 import re
 
 from . import catalog
+from .i18n import _
 
 KEY_ENV = "ES2ARC_SECRET_KEY"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{1,120}$")
@@ -21,10 +22,11 @@ def _aead():
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     raw = os.environ.get(KEY_ENV)
     if not raw:
-        raise RuntimeError(f"{KEY_ENV} tanımlı değil: arayüzden şifre saklanamaz (bkz. deploy/setup-server.sh)")
+        raise RuntimeError(_("{key_env} is not set: passwords cannot be stored from the UI (see deploy/setup-server.sh)",
+                             key_env=KEY_ENV))
     key = base64.b64decode(raw)
     if len(key) != 32:
-        raise RuntimeError(f"{KEY_ENV} 32 baytlık anahtarın base64'ü olmalı")
+        raise RuntimeError(_("{key_env} must be the base64 of a 32-byte key", key_env=KEY_ENV))
     return AESGCM(key)
 
 
@@ -38,13 +40,13 @@ def available() -> bool:
 
 def _check(name: str) -> None:
     if not NAME_RE.match(name):
-        raise ValueError(f"geçersiz gizli bilgi adı: {name!r}")
+        raise ValueError(_("invalid secret name: {name!r}", name=name))
 
 
 def put(name: str, value: str, actor: str) -> None:
     _check(name)
     if not value:
-        raise ValueError("boş değer saklanmaz")
+        raise ValueError(_("empty values are not stored"))
     nonce = os.urandom(12)
     ct = _aead().encrypt(nonce, value.encode("utf-8"), name.encode("utf-8"))
     with catalog.connect() as conn:
@@ -56,7 +58,7 @@ def put(name: str, value: str, actor: str) -> None:
             """,
             (name, nonce, ct, actor),
         )
-    catalog.log_activity(actor, "secret_set", {"name": name})  # değer yazılmaz
+    catalog.log_activity(actor, "secret_set", {"name": name})  # the value is not logged
 
 
 def get(name: str) -> str:
@@ -64,12 +66,12 @@ def get(name: str) -> str:
     with catalog.connect() as conn:
         row = conn.execute("SELECT nonce, ciphertext FROM secrets WHERE name=%s", (name,)).fetchone()
     if not row:
-        raise RuntimeError(f"kayıtlı gizli bilgi yok: {name}")
+        raise RuntimeError(_("no stored secret: {name}", name=name))
     return _aead().decrypt(bytes(row["nonce"]), bytes(row["ciphertext"]), name.encode("utf-8")).decode("utf-8")
 
 
 def info(names: list[str]) -> dict[str, dict]:
-    """Verilen adlardan kayıtlı olanlar: {ad: {updated_at, updated_by}} (değer yok)."""
+    """The given names that are stored: {name: {updated_at, updated_by}} (no values)."""
     if not names:
         return {}
     with catalog.connect() as conn:
@@ -79,7 +81,7 @@ def info(names: list[str]) -> dict[str, dict]:
 
 
 def es_name(tenant_id: str, url: str) -> str:
-    """Bir tenant'ın bir ES bağlantısının şifre kaydı adı (aynı ES'i kullanan kaynaklar paylaşır)."""
+    """Secret record name for a tenant's ES connection (sources using the same ES share it)."""
     from urllib.parse import urlsplit
     parts = urlsplit(url if "://" in url else f"http://{url}")
     host = (parts.hostname or "es").lower()

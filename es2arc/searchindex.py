@@ -1,23 +1,24 @@
-"""Arama indeksi: her arşiv günü için hangi değerin hangi Parquet dosyasında geçtiğini tutan küçük
-bir yan dosya. Arama, nadir değerlerde (IP, kullanıcı, trace id, fatura no / GUID gibi kelimeler)
-yalnız eşleşebilecek dosyaları okur; ilgisiz günler hiç açılmaz.
+"""Search index: a small side file per archived day recording which value occurs in which Parquet
+file. For rare values (IP, user, trace id, words such as an invoice no / GUID) the search reads only
+the files that may match; irrelevant days are never opened.
 
-Yer: `{bucket}/{prefix}/_search-index/source={kaynak}/date={gün}.parquet` (arama glob'u
-`source=*/date=*/*.parquet` bunu görmez). Sütunlar: k (alan), v (değer), f (dosya adı); (k, v)
-sırasına dizili, böylece Parquet min/max istatistikleri aramada blokları atlatır.
+Location: `{bucket}/{prefix}/_search-index/source={source}/date={day}.parquet` (the search glob
+`source=*/date=*/*.parquet` does not see it). Columns: k (field), v (value), f (file name); sorted
+by (k, v), so Parquet min/max statistics let the search skip blocks.
 
-Alanlar:
-  ip    src_ip (tam değer)
-  user  user (küçük harf)
-  trace trace_id (küçük harf)
-  w     message + raw içindeki kelimeler: küçük harfe çevrilip harf/rakam olmayan her karakterden
-        bölünür (ASCII a-z0-9), 3–64 karakter
+Fields:
+  ip    src_ip (exact value)
+  user  user (lowercase)
+  trace trace_id (lowercase)
+  w     words in message + raw: lowercased and split at every character that is not a letter/digit
+        (ASCII a-z0-9), 3–64 characters
 
-Geçerlilik: indeks kurulurken günün dosya listesinin imzası (yol + sha256) kataloğa yazılır;
-dosyalar değişirse (recompact) imza tutmaz ve o gün indekssiz (tam tarama) aranır.
+Validity: when the index is built, a signature of the day's file list (path + sha256) is written to
+the catalog; if the files change (recompact) the signature no longer matches and that day is searched
+without the index (full scan).
 
-Metin aramasında indeks kelime düzeyinde çalışır: aranan metnin kelimeleri belgede tam kelime
-olarak (sonuncusu önek olarak) geçmelidir. "Kelime içinde de ara" seçilirse indeks kullanılmaz.
+For text search the index works at word level: the words of the searched text must occur in the
+document as whole words (the last one as a prefix). If "match inside words" is chosen, the index is not used.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import pyarrow.parquet as pq
 
 from . import catalog, storage
 from .config import SourceConfig, StorageConfig, TenantConfig
+from .i18n import _
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +47,7 @@ VERSION = 1
 FOLDER = "_search-index"
 WORD_SPLIT = r"[^a-z0-9]+"
 MIN_WORD, MAX_WORD = 3, 64
-# Paralel dosya: her süreç ~1 GB'a kadar bellek kullanır (dosyanın raw sütunu + dilim)
+# Files in parallel: each process uses up to ~1 GB of memory (the file's raw column + slice)
 INDEX_WORKERS = int(os.environ.get("ES2ARC_INDEX_WORKERS", "3"))
 
 
@@ -54,7 +56,7 @@ def index_path(st: StorageConfig, source_name: str, day: dt.date) -> str:
 
 
 def uri(path: str) -> str:
-    """Katalogdaki depo yolunu DuckDB'nin okuyacağı adrese çevirir (arama ile aynı kural)."""
+    """Converts a storage path from the catalog into an address DuckDB can read (same rule as search)."""
     return path if "://" in path or path.startswith("/") or ":" in path[:3] else f"s3://{path}"
 
 
@@ -66,13 +68,13 @@ def files_signature(files: list[dict]) -> str:
 
 
 def query_words(text: str) -> list[str]:
-    """Aranan metnin indekste aranabilecek kelimeleri (indeksle aynı bölme kuralı)."""
-    # İndeksle birebir aynı kural: UTF-8 baytları tablodan geçirilir (yalnız ASCII harf/rakam kalır)
+    """Words of the searched text that can be looked up in the index (same splitting rule as the index)."""
+    # Exactly the same rule as the index: UTF-8 bytes go through the table (only ASCII letters/digits remain)
     mapped = text.encode("utf-8").translate(_QUERY_TABLE).decode("ascii")
     return [w for w in mapped.split(" ") if MIN_WORD <= len(w) <= MAX_WORD]
 
 
-# --- kurma --------------------------------------------------------------------
+# --- building --------------------------------------------------------------------
 
 @dataclass
 class IndexResult:
@@ -90,7 +92,7 @@ def _unique(arr) -> pa.Array:
     return pc.drop_null(pc.unique(arr))
 
 
-# Bayt -> küçük harf ASCII harf/rakam; diğer her bayt (boşluk, noktalama, UTF-8 çok baytlı) 0 = ayraç
+# Byte -> lowercase ASCII letter/digit; every other byte (space, punctuation, UTF-8 multibyte) 0 = separator
 _LUT = np.zeros(256, np.uint8)
 _LUT[48:58] = np.arange(48, 58)
 _LUT[97:123] = np.arange(97, 123)
@@ -100,13 +102,13 @@ _LUT[65:91] = np.arange(97, 123)
 _QUERY_TABLE = bytes(c if c else 32 for c in _LUT.tolist())
 
 
-_SLICE_BYTES = 32 * 1024 * 1024  # metin bu boyda dilimlerle bölünür (bellek tepe noktası sınırlı)
+_SLICE_BYTES = 32 * 1024 * 1024  # text is split into slices of this size (bounds peak memory)
 
 
 def _words(col) -> pa.Array:
-    """Sütundaki tekil kelimeler. Regex yerine bayt tablosuyla (numpy) bölünür: ~4 kat hızlı.
-    Satır sınırları da ayraçtır (iki satırın kelimeleri birleşmez). Büyük sütunlar ~32 MB'lık
-    satır dilimleriyle işlenir; bir dosyanın `raw`'ı 500 MB'ı aşabiliyor."""
+    """Unique words in the column. Split with a byte table (numpy) instead of a regex: ~4x faster.
+    Row boundaries are separators too (words of two rows are not joined). Large columns are processed
+    in ~32 MB row slices; a file's `raw` can exceed 500 MB."""
     arr = col.cast(pa.large_string())
     if isinstance(arr, pa.ChunkedArray):
         arr = arr.combine_chunks()
@@ -117,7 +119,7 @@ def _words(col) -> pa.Array:
     out: list[pa.Array] = []
     i = 0
     while i < n:
-        # i'den başlayıp ~_SLICE_BYTES'a kadar olan satırlar (en az bir satır)
+        # rows from i up to ~_SLICE_BYTES (at least one row)
         j = int(np.searchsorted(offs, offs[i] + _SLICE_BYTES, side="right")) - 1
         j = min(max(j, i + 1), n)
         out.append(_words_slice(arr, offs[i:j + 1]))
@@ -150,7 +152,7 @@ def _words_slice(arr, offs) -> pa.Array:
 
 
 def _file_terms(pf: pq.ParquetFile) -> dict[str, pa.Array]:
-    """Bir dosyanın alan başına tekil değerleri. Satır grubu ve sütun sütun okunur (bellek sınırlı)."""
+    """A file's unique values per field. Read row group by row group and column by column (bounded memory)."""
     have = set(pf.schema_arrow.names)
     acc: dict[str, list[pa.Array]] = {"ip": [], "user": [], "trace": [], "w": []}
     for rg in range(pf.num_row_groups):
@@ -174,8 +176,8 @@ def _file_terms(pf: pq.ParquetFile) -> dict[str, pa.Array]:
 
 
 def _file_part(job: dict) -> int:
-    """Tek dosyanın indeks satırlarını yerel bir Parquet'e yazar (süreç havuzunda çalışır; depoyu
-    kendisi açar). Sonuç diske gider; ana sürece büyük tablo taşınmaz."""
+    """Writes one file's index rows to a local Parquet (runs in the process pool; opens the storage
+    itself). The result goes to disk; no large table is passed back to the main process."""
     from .config import StorageConfig
     filesystem = job.get("fs") or storage.open_fs(StorageConfig.model_validate(job["storage"]))
     path = job["path"]
@@ -196,9 +198,9 @@ def _empty() -> pa.Table:
 
 def build_file(filesystem, paths: list[str], out: str, progress=None, *, st: StorageConfig | None = None,
                workers: int = 1, memory: str = "1GB") -> int:
-    """Günün dosyalarından indeks dosyasını `out`'a yazar; satır (terim) sayısını döner.
-    Her arşiv dosyası ayrı bir ara Parquet'e işlenir (`workers` > 1 ve `st` varsa ayrı süreçlerde),
-    sonra DuckDB (k, v, f) sırasına dizip tek dosya yazar; bellek `memory` ile sınırlı, taşanı diske."""
+    """Writes the index file for the day's files to `out`; returns the row (term) count.
+    Each archive file is processed into its own intermediate Parquet (in separate processes if `workers` > 1
+    and `st` is given), then DuckDB sorts by (k, v, f) and writes one file; memory is bounded by `memory`, overflow spills to disk."""
     import duckdb
     with tempfile.TemporaryDirectory() as tmp:
         jobs = [{"path": p, "out": os.path.join(tmp, f"part-{i:05d}.parquet")} for i, p in enumerate(paths)]
@@ -241,14 +243,14 @@ def is_current(tenant_id: str, source_name: str, day: dt.date, sig: str) -> bool
 
 def build_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *, force: bool = False,
               progress=None, workers: int | None = None) -> IndexResult:
-    """Günün indeksini kurar (dosyaları değişmemişse ve force değilse atlar)."""
+    """Builds the day's index (skips it if its files have not changed and force is not set)."""
     start = time.monotonic()
     job = catalog.get_job(tenant.id, source.name, day)
     if not job or job["status"] != "verified":
-        return IndexResult(day, "skipped", error="gün doğrulanmış değil")
+        return IndexResult(day, "skipped", error=_("day is not verified"))
     files = catalog.job_files(job["id"])
     if not files:
-        return IndexResult(day, "skipped", error="dosya yok")
+        return IndexResult(day, "skipped", error=_("no files"))
     sig = files_signature(files)
     if not force and is_current(tenant.id, source.name, day, sig):
         return IndexResult(day, "skipped")
@@ -272,14 +274,14 @@ def build_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *, force
                 (tenant.id, source.name, day, remote, sig, VERSION, terms, size))
         return IndexResult(day, "built", terms=terms, bytes=size, seconds=time.monotonic() - start)
     except Exception as exc:
-        log.exception("arama indeksi kurulamadı: %s/%s %s", tenant.id, source.name, day)
+        log.exception("could not build search index: %s/%s %s", tenant.id, source.name, day)
         return IndexResult(day, "failed", error=str(exc)[:500], seconds=time.monotonic() - start)
 
 
-# --- kullanma -------------------------------------------------------------------
+# --- using -------------------------------------------------------------------
 
 def valid_indexes(tenant_id: str, days: list[tuple[str, dt.date]]) -> dict[tuple[str, dt.date], str]:
-    """Verilen (kaynak, gün)'lerden indeksi güncel olanlar: {(kaynak, gün): indeks yolu}."""
+    """Of the given (source, day) pairs, those whose index is current: {(source, day): index path}."""
     if not days:
         return {}
     srcs = sorted({s for s, _ in days})
@@ -308,7 +310,7 @@ def valid_indexes(tenant_id: str, days: list[tuple[str, dt.date]]) -> dict[tuple
 
 def lookups(ip: str | None = None, user: str | None = None, trace_id: str | None = None,
             text: str | None = None) -> list[tuple[str, str, bool]]:
-    """Filtreden indeks koşulları: (alan, değer, önek_mi). Hepsi aynı dosyada geçmeli."""
+    """Index conditions from the filter: (field, value, is_prefix). All must occur in the same file."""
     out: list[tuple[str, str, bool]] = []
     if ip:
         out.append(("ip", ip, False))
@@ -318,7 +320,7 @@ def lookups(ip: str | None = None, user: str | None = None, trace_id: str | None
         out.append(("trace", trace_id.lower(), False))
     if text:
         words = query_words(text)
-        # Metnin son kelimesi yazılırken kesilmiş olabilir: önek olarak aranır (ör. "timeo" -> timeout)
+        # The last word of the text may be cut off mid-typing: it is searched as a prefix (e.g. "timeo" -> timeout)
         tail_open = bool(text) and text[-1].isalnum()
         for w in dict.fromkeys(words):
             out.append(("w", w, tail_open and w == words[-1]))
@@ -327,8 +329,8 @@ def lookups(ip: str | None = None, user: str | None = None, trace_id: str | None
 
 def candidate_files(con, index_paths: dict[tuple[str, dt.date], str],
                     conds: list[tuple[str, str, bool]]) -> dict[tuple[str, dt.date], list[str]]:
-    """İndeksli günlerde tüm koşulları sağlayabilecek dosyalar: {(kaynak, gün): [dosya adı]}.
-    Hiç dosya çıkmayan gün sözlükte yer almaz (okunmaz)."""
+    """Files on indexed days that may satisfy all conditions: {(source, day): [file name]}.
+    A day with no matching file is not in the dict (it is not read)."""
     if not index_paths or not conds:
         return {}
     by_path = {uri(p): key for key, p in index_paths.items()}

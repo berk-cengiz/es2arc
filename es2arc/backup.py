@@ -1,10 +1,11 @@
-"""Katalog (Postgres) yedeği: günde bir `pg_dump` (custom biçim) ilk projenin arşiv bucket'ında
-`_catalog-backups/` klasörüne yazılır (arşiv erişim anahtarı yalnız o bucket'a yetkili; aramalar
-yalnız `source=*/date=*` altını okur); `KEEP_DAYS` günden eskiler silinir.
+"""Catalog (Postgres) backup: once a day a `pg_dump` (custom format) is written to the
+`_catalog-backups/` folder in the first project's archive bucket (the archive access key is only
+authorized for that bucket; searches only read under `source=*/date=*`); backups older than
+`KEEP_DAYS` days are deleted.
 
-Katalog iş geçmişini, kilit tarihlerini, kullanıcıları ve denetim kayıtlarını tutar. Parquet
-dosyaları ve manifest'ler zaten arşivde olduğundan arşiv katalogsuz da okunabilir; ama bu
-kayıtlar yalnız buradadır. Geri yükleme: `pg_restore --clean --if-exists -d <DATABASE_URL> <dosya>`.
+The catalog holds job history, lock dates, users and audit records. Parquet files and manifests
+are already in the archive, so the archive can be read without the catalog; but these records
+exist only here. Restore: `pg_restore --clean --if-exists -d <DATABASE_URL> <file>`.
 """
 
 from __future__ import annotations
@@ -20,17 +21,18 @@ from pyarrow import fs
 
 from . import catalog, storage
 from .config import StorageConfig, database_url
+from .i18n import _
 
 log = logging.getLogger(__name__)
 
 FOLDER = "_catalog-backups"
 KEEP_DAYS = int(os.environ.get("ES2ARC_BACKUP_KEEP_DAYS", "30"))
 EVERY = dt.timedelta(hours=24)
-STALE = dt.timedelta(hours=48)  # bundan eskiyse genel bakışta uyarı
+STALE = dt.timedelta(hours=48)  # older than this: warning on the overview
 
 
 def _target() -> tuple[StorageConfig, str] | None:
-    """Yedeğin yazılacağı (depolama, klasör): ilk projenin bucket'ı."""
+    """Where the backup is written (storage, folder): the first project's bucket."""
     tenants = catalog.list_tenants()
     if not tenants:
         return None
@@ -56,10 +58,10 @@ def _record(value: dict) -> None:
 
 
 def backup_catalog() -> dict:
-    """Yedeği alır, yükler, eskileri temizler; sonucu kataloğa yazar."""
+    """Takes the backup, uploads it, prunes old ones; records the result in the catalog."""
     target = _target()
     if target is None:
-        raise RuntimeError("yedek için depolama yok (henüz proje tanımlı değil)")
+        raise RuntimeError(_("No storage for the backup (no project defined yet)"))
     st, folder = target
     s3 = storage.open_fs(st)
     name = f"catalog-{dt.datetime.now(dt.timezone.utc):%Y%m%d-%H%M}.dump"
@@ -77,25 +79,25 @@ def backup_catalog() -> dict:
                 s3.delete_file(info.path)
                 pruned += 1
             except OSError as exc:
-                log.warning("eski katalog yedeği silinemedi (%s): %s", info.path, exc)
+                log.warning("could not delete old catalog backup (%s): %s", info.path, exc)
     result = {"ok": True, "file": f"{folder}/{name}", "bytes": size, "pruned": pruned}
     _record(result)
-    log.warning("katalog yedeği alındı: %s (%d bayt, %d eski silindi)", result["file"], size, pruned)
+    log.warning("catalog backup taken: %s (%d bytes, %d old deleted)", result["file"], size, pruned)
     return result
 
 
 def maybe_backup(now: dt.datetime | None = None) -> dict | None:
-    """Son yedek `EVERY`'den eskiyse yedek alır (zamanlayıcıdan çağrılır). Hatayı kaydedip yutar."""
+    """Takes a backup if the last one is older than `EVERY` (called by the scheduler). Records and swallows errors."""
     now = now or dt.datetime.now(dt.timezone.utc)
     last = last_backup()
     if last and last.get("ok") and now - last["at"] < EVERY:
         return None
     if last and not last.get("ok") and now - last["at"] < dt.timedelta(hours=1):
-        return None  # başarısız denemeyi saatte birden sık tekrarlama
+        return None  # do not retry a failed attempt more than once an hour
     try:
         return backup_catalog()
     except Exception as exc:
         err = exc.stderr.decode(errors="replace")[:500] if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        log.exception("katalog yedeği alınamadı")
+        log.exception("catalog backup failed")
         _record({"ok": False, "error": err})
         return None

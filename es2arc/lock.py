@@ -1,8 +1,8 @@
-"""WORM: doğrulanmış bir günü S3 Object Lock ile saklama süresi boyunca kilitler.
+"""WORM: locks a verified day with S3 Object Lock for the retention period.
 
-Kilit tarihi = gün + tenant'ın `archive_years` yılı (UTC gece yarısı). Önce manifest'e kilit
-bilgisi yazılır, sonra her Parquet dosyası ve manifest kilitlenir. Kilitli gün yeniden
-yazılamaz (export --force, recompact reddedilir); kilit uzatılabilir ama kısaltılamaz.
+Lock date = day + the tenant's `archive_years` years (UTC midnight). The lock info is written to
+the manifest first, then every Parquet file and the manifest are locked. A locked day cannot be
+rewritten (export --force and recompact are refused); a lock can be extended but not shortened.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass
 
 from . import catalog, storage
+from .i18n import _
 from .config import SourceConfig, TenantConfig
 
 log = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ class LockResult:
 def lock_until(day: dt.date, years: int) -> dt.datetime:
     try:
         end = day.replace(year=day.year + years)
-    except ValueError:  # 29 Şubat
+    except ValueError:  # 29 February
         end = day.replace(year=day.year + years, day=28)
     return dt.datetime.combine(end + dt.timedelta(days=1), dt.time(), tzinfo=dt.timezone.utc)
 
@@ -40,16 +41,18 @@ def manifest_lock(manifest: dict) -> dict | None:
 def lock_day(tenant: TenantConfig, source: SourceConfig, day: dt.date) -> LockResult:
     mode = tenant.retention.lock
     if mode == "none":
-        return LockResult(day=day, status="skipped", error="tenant için kilit kapalı (retention.lock: none)")
+        return LockResult(day=day, status="skipped", error=_("Locking is off for the tenant (retention.lock: none)"))
     job = catalog.get_job(tenant.id, source.name, day)
     if not job or job["status"] != "verified":
-        state = job["status"] if job else "yok"
         if job and job["status"] == "empty":
             return LockResult(day=day, status="skipped")
-        return LockResult(day=day, status="failed", error=f"yalnızca doğrulanmış gün kilitlenir (durum: {state})")
+        error = (_("Only verified days can be locked (status: {status})", status=job["status"]) if job
+                 else _("Only verified days can be locked (status: none)"))
+        return LockResult(day=day, status="failed", error=error)
     if not storage.object_lock_enabled(tenant.storage):
         return LockResult(day=day, status="failed",
-                          error=f"bucket Object Lock açık değil: {tenant.storage.bucket} (bucket kilitli oluşturulmalı)")
+                          error=_("Object Lock is not enabled on bucket {bucket} (the bucket must be created with locking)",
+                                  bucket=tenant.storage.bucket))
 
     s3 = storage.open_fs(tenant.storage)
     remote_dir = storage.day_dir(tenant.storage, source.name, day)
@@ -62,16 +65,16 @@ def lock_day(tenant: TenantConfig, source: SourceConfig, day: dt.date) -> LockRe
         return LockResult(day=day, status="skipped", until=dt.datetime.fromisoformat(current["until"]))
 
     try:
-        if not current:  # kilitli manifest yeniden yazılamaz; ilk kilitte bilgi eklenir
+        if not current:  # a locked manifest cannot be rewritten; the info is added on the first lock
             manifest["lock"] = {"mode": mode, "until": until.isoformat(),
                                 "locked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
             storage.write_json(s3, mpath, manifest)
         for f in manifest["files"]:
             storage.lock_object(tenant.storage, f"{remote_dir}/{f['name']}", mode, until)
         storage.lock_object(tenant.storage, mpath, mode, until)
-        storage.purge_noncurrent(tenant.storage, mpath)  # kilitsiz eski manifest sürümleri
+        storage.purge_noncurrent(tenant.storage, mpath)  # old, unlocked manifest versions
         catalog.set_job_lock(job["id"], until)
         return LockResult(day=day, status="locked", until=until)
     except Exception as exc:
-        log.exception("kilit başarısız: %s/%s %s", tenant.id, source.name, day)
+        log.exception("lock failed: %s/%s %s", tenant.id, source.name, day)
         return LockResult(day=day, status="failed", error=str(exc))

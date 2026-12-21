@@ -1,15 +1,16 @@
-"""Arşivden ES'e geri yazma ve geri kurma sınavı.
+"""Restoring from the archive to ES, and the rebuild test.
 
-Geri kurma: Parquet satırı -> özgün `_source`. raw JSON'a ana kolonlar profildeki ilk aday yola
-(iç içe) ve zaman alanı geri eklenir (bkz. transform.py, şema 2). Şema 1 günlerinde zaman
-milisaniyeye/UTC'ye indirgenmiş olarak, ana kolonlar ilk aday yola yazılır.
+Rebuild: Parquet row -> original `_source`. Core columns are added back to the raw JSON at the
+profile's first candidate path (nested) along with the time field (see transform.py, schema 2).
+For schema 1 days the time is written reduced to milliseconds/UTC, and core columns to the first candidate path.
 
-Geri yazma: `_id` korunur ve `create` ile yazılır; hedefte aynı `_id` varsa dokunulmaz (iki kez
-çalıştırmak güvenlidir, var olan belge asla ezilmez). Hedef indeks yoksa arşivdeki eşleme/ayarlarla
-kurulur; ILM ayarı (`index.lifecycle`) kopyalanmaz, yoksa eski tarihli veri hedefte hemen silinebilir.
+Restore: `_id` is kept and documents are written with `create`; if the target already has the same
+`_id` it is left untouched (running twice is safe, an existing document is never overwritten). If the
+target index does not exist it is created with the archived mapping/settings; the ILM setting
+(`index.lifecycle`) is not copied, otherwise old-dated data could be deleted on the target right away.
 
-Geri kurma sınavı: indeks ES'ten silinmeden önce her günden örnek belgeler arşivden geri kurulup
-ES'teki özgünüyle karşılaştırılır; fark varsa indeks silinmez.
+Rebuild test: before an index is deleted from ES, sample documents from each day are rebuilt from the
+archive and compared with the original in ES; if they differ the index is not deleted.
 """
 
 from __future__ import annotations
@@ -29,18 +30,19 @@ from . import catalog, storage
 from .config import SourceConfig, TenantConfig
 from .es_source import agg, day_query, make_client
 from .exporter import make_noter
+from .i18n import _
 from .profiles import CORE_FIELDS, resolve_mapping
 from .transform import COPIED_KEY, _find, format_ts, parse_ts
 
 log = logging.getLogger(__name__)
 
-# İndeks ayarlarından hedefe kopyalanmayanlar (ES'in kendi atadıkları ve ILM)
+# Index settings not copied to the target (those ES assigns itself, and ILM)
 _SKIP_SETTINGS = {"uuid", "creation_date", "version", "provided_name", "routing", "resize", "history",
                   "lifecycle", "blocks", "verified_before_close", "frozen", "store"}
 INDEX_NAME_RE = r"^[a-z0-9][a-z0-9._-]{0,200}$"
 
 
-# --- geri kurma ----------------------------------------------------------------
+# --- rebuild ----------------------------------------------------------------
 
 def _put(obj: dict, path: str, value: Any) -> None:
     parts = path.split(".")
@@ -49,7 +51,7 @@ def _put(obj: dict, path: str, value: Any) -> None:
         nxt = cur.get(p)
         if nxt is None:
             nxt = cur[p] = {}
-        elif not isinstance(nxt, dict):  # yol çakışıyor; noktalı düz anahtar olarak yaz
+        elif not isinstance(nxt, dict):  # path conflict; write as a dotted flat key
             obj[path] = value
             return
         cur = nxt
@@ -57,7 +59,7 @@ def _put(obj: dict, path: str, value: Any) -> None:
 
 
 def rebuild_source(row: dict, mapping: dict[str, list[str]], timestamp_field: str) -> dict:
-    """Arşiv satırından özgün `_source`'u kurar."""
+    """Builds the original `_source` from an archive row."""
     src = json.loads(row["raw"]) if row.get("raw") else {}
     copied = set(src.pop(COPIED_KEY, None) or [])
     for col in CORE_FIELDS:
@@ -71,10 +73,10 @@ def rebuild_source(row: dict, mapping: dict[str, list[str]], timestamp_field: st
     return src
 
 
-# --- indeks eşlemesi --------------------------------------------------------------
+# --- index mapping --------------------------------------------------------------
 
 def save_index_meta(es, tenant: TenantConfig, source: SourceConfig, index: str, s3=None) -> bool:
-    """İndeksin eşleme/ayar/alias kaydını arşive yazar (yoksa). Yazıldıysa True."""
+    """Writes the index's mapping/settings/alias record to the archive (if missing). True if written."""
     s3 = s3 or storage.open_fs(tenant.storage)
     path = storage.index_meta_path(tenant.storage, source.name, index)
     if storage.exists(s3, path):
@@ -85,7 +87,7 @@ def save_index_meta(es, tenant: TenantConfig, source: SourceConfig, index: str, 
         "mappings": info.get("mappings", {}), "settings": info.get("settings", {}),
         "aliases": info.get("aliases", {}),
     })
-    log.warning("indeks eşlemesi arşive yazıldı: %s", index)
+    log.warning("index mapping written to the archive: %s", index)
     return True
 
 
@@ -100,7 +102,7 @@ def save_all_index_meta(tenant: TenantConfig, source: SourceConfig) -> int:
 
 
 def save_day_index_meta(es, tenant: TenantConfig, source: SourceConfig, day: dt.date) -> None:
-    """Günün belgelerinin bulunduğu indekslerin kaydını arşive yazar."""
+    """Writes the records of the indices holding the day's documents to the archive."""
     resp = es.search(index=source.indices, size=0, query=day_query(source, day), track_total_hits=False,
                      aggs={"i": {"terms": {"field": "_index", "size": 50}}})
     s3 = storage.open_fs(tenant.storage)
@@ -113,7 +115,7 @@ def _creatable_settings(settings: dict) -> dict:
     return {"index": {k: v for k, v in index.items() if k not in _SKIP_SETTINGS}}
 
 
-# --- geri yazma -----------------------------------------------------------------
+# --- restore -----------------------------------------------------------------
 
 @dataclass
 class RestoreResult:
@@ -133,7 +135,7 @@ def target_client(source: SourceConfig, target: str | None):
     for t in source.restore_targets:
         if t.name == target:
             return make_client(t)
-    raise KeyError(f"geri yazma hedefi yok: {target}")
+    raise KeyError(_("no such restore target: {target}", target=target))
 
 
 def _ensure_index(es, tenant: TenantConfig, source: SourceConfig, original: str, name: str, s3,
@@ -142,12 +144,12 @@ def _ensure_index(es, tenant: TenantConfig, source: SourceConfig, original: str,
         return
     path = storage.index_meta_path(tenant.storage, source.name, original)
     if not storage.exists(s3, path):
-        warnings.append(f"{original}: arşivde eşleme kaydı yok, ES dinamik eşlemeyle kuracak")
+        warnings.append(_("{index}: no mapping record in the archive, ES will create it with dynamic mapping", index=original))
         return
     meta = storage.read_json(s3, path)
     es.indices.create(index=name, mappings=meta.get("mappings") or None,
                       settings=_creatable_settings(meta.get("settings")))
-    log.warning("geri yazma: indeks kuruldu %s (eşleme: %s)", name, original)
+    log.warning("restore: index created %s (mapping: %s)", name, original)
 
 
 def restore_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *, target: str | None = None,
@@ -156,7 +158,7 @@ def restore_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *, tar
     if not job or job["status"] == "empty":
         return RestoreResult(day=day, status="no_data")
     if job["status"] != "verified":
-        return RestoreResult(day=day, status="failed", error=f"gün arşivde doğrulanmış değil ({job['status']})")
+        return RestoreResult(day=day, status="failed", error=_("day is not verified in the archive ({status})", status=job["status"]))
     s3 = storage.open_fs(tenant.storage)
     manifest = storage.read_json(s3, storage.manifest_path(tenant.storage, source.name, day))
     mapping = manifest.get("mapping", {}).get("fields") or resolve_mapping(source.profile, source.fields)
@@ -201,16 +203,17 @@ def restore_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *, tar
     result.indices = sorted(ready)
     if result.failed:
         result.status = "failed"
-        result.error = f"{result.failed} belge yazılamadı: " + " | ".join(errors)
+        result.error = _("{n} documents could not be written: {errors}", n=result.failed, errors=" | ".join(errors))
     elif result.created + result.existed != total:
         result.status = "failed"
-        result.error = f"sayı tutmuyor: arşiv {total}, yazılan {result.created} + var olan {result.existed}"
+        result.error = _("count mismatch: archive {total}, written {created} + existing {existed}",
+                         total=total, created=result.created, existed=result.existed)
     if progress:
         progress(done, total)
     return result
 
 
-# --- geri kurma sınavı -------------------------------------------------------------
+# --- rebuild test -------------------------------------------------------------
 
 def _truncate_ms(value: Any) -> Any:
     ts = parse_ts(value)
@@ -218,7 +221,7 @@ def _truncate_ms(value: Any) -> Any:
 
 
 def compare(orig: dict, rebuilt: dict, ts_field: str, noter, schema_version: int) -> str:
-    """exact | blob (yalnız belge notu farkı) | ts_precision (şema 1: ms altı/ofset) | mismatch"""
+    """exact | blob (differs only by document notes) | ts_precision (schema 1: sub-ms/offset) | mismatch"""
     if rebuilt == orig:
         return "exact"
     if noter is not None and rebuilt == noter.obj(orig):
@@ -284,7 +287,7 @@ def roundtrip_day(es, tenant: TenantConfig, source: SourceConfig, day: dt.date, 
 
 def roundtrip_index(tenant: TenantConfig, source: SourceConfig, index: str, days: list[str],
                     sample: int = 50) -> dict:
-    """İndeksin her verili günü için geri kurma sınavı; sonucu kataloğa yazar."""
+    """Rebuild test for each day of the index that has data; writes the result to the catalog."""
     es = make_client(source)
     s3 = storage.open_fs(tenant.storage)
     totals = {"sampled": 0, "exact": 0, "blob": 0, "ts_precision": 0, "mismatch": 0, "es_missing": 0}
@@ -308,7 +311,7 @@ def roundtrip_index(tenant: TenantConfig, source: SourceConfig, index: str, days
             """,
             (tenant.id, source.name, index, ok, Jsonb(totals), Jsonb(examples)),
         )
-    log.warning("geri kurma sınavı %s: %s %s", index, "geçti" if ok else "KALDI", totals)
+    log.warning("rebuild test %s: %s %s", index, "passed" if ok else "FAILED", totals)
     return {"ok": ok, **totals, "examples": examples}
 
 

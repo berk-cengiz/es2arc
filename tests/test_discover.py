@@ -122,8 +122,8 @@ class FakeES:
 
 def test_discover_end_to_end_with_fake_es():
     res = d.discover(FakeES(), today=D(2026, 11, 9))
-    assert any("tek düğüm" in w for w in res["cluster"]["warnings"])
-    assert any("%85" in w for w in res["cluster"]["warnings"])
+    assert any("single node" in w for w in res["cluster"]["warnings"])
+    assert any("85%" in w for w in res["cluster"]["warnings"])
     fams = {f["pattern"]: f for f in res["families"]}
     assert set(fams) == {"app-prod-20*", "nodate"}  # sistem indeksi yok
     app = fams["app-prod-20*"]
@@ -132,4 +132,4 @@ def test_discover_end_to_end_with_fake_es():
     assert app["docs"] == 8000 and app["spill_count"] == 0
     nd = fams["nodate"]
     assert nd["status"] == "blocked" and not nd["selected"]
-    assert any("Tarih türünde" in b for b in nd["blocked"])
+    assert any("No date-type field" in b for b in nd["blocked"])

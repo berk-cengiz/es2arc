@@ -52,7 +52,7 @@ def test_slice_error_survives_process_boundary(monkeypatch):
     with pytest.raises(exporter.SliceError) as info:
         exporter._export_slice_safe({"slice_id": 3})
     back = pickle.loads(pickle.dumps(info.value))
-    assert "dilim 3" in str(back) and "ApiError" in str(back)
+    assert "slice 3" in str(back) and "ApiError" in str(back)
 
 
 def test_pattern_without_indices_means_no_data():

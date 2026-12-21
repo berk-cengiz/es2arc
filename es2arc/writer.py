@@ -1,8 +1,8 @@
-"""Bir günün satırlarını Parquet+ZSTD dosyalarına yazar ve depolamaya yükler.
+"""Writes a day's rows to Parquet+ZSTD files and uploads them to storage.
 
-Her dosya önce yerel geçici dosyaya yazılır; SHA-256 hesaplanıp yüklenir. Dosya içinde
-satırlar kaynağın `sort_by` sırasına dizilir (varsayılan src_ip, user, ts): Parquet min/max
-istatistikleri sayesinde IP / kullanıcı aramalarında ilgisiz satır grupları okunmadan atlanır.
+Each file is first written to a local temp file; its SHA-256 is computed and it is uploaded. Within a
+file, rows are ordered by the source's `sort_by` (default src_ip, user, ts): thanks to Parquet min/max
+statistics, irrelevant row groups are skipped without reading in IP / user searches.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ DEFAULT_SORT = ["src_ip", "user", "ts"]
 
 def write_part(s3: fs.FileSystem, table: pa.Table, remote: str, *, sort_by: list[str] = DEFAULT_SORT,
                zstd_level: int = 9, row_group_size: int = 100_000) -> dict[str, Any]:
-    """Tabloyu sıralayıp tek Parquet dosyası olarak yükler ve dosya bilgisini döner."""
+    """Sorts the table, uploads it as a single Parquet file and returns the file info."""
     table = table.sort_by([(c, "ascending") for c in sort_by])
     fd, local = tempfile.mkstemp(suffix=".parquet", prefix="es2arc-")
     os.close(fd)
@@ -74,12 +74,12 @@ class DayWriter:
         self.zstd_level = zstd_level
         self.sort_by = sort_by
         self.name_prefix = name_prefix
-        # Dosyalar arka planda yazılır (sıkıştırma + yükleme); bu sırada sonraki paket işlenir.
-        # Bellek sınırı için aynı anda en fazla bir dosya bekler.
+        # Files are written in the background (compression + upload) while the next batch is processed.
+        # To bound memory, at most one file waits at a time.
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parquet")
         self._pending: list[Future] = []
         self._count = 0
-        # Satırlar Python dict yerine Arrow tablosu olarak tamponlanır (çok daha az bellek).
+        # Rows are buffered as Arrow tables instead of Python dicts (much less memory).
         self.buffer: list[pa.Table] = []
         self.buffered_rows = 0
         self.buffered_bytes = 0
@@ -92,7 +92,7 @@ class DayWriter:
         self.buffer.append(table)
         self.buffered_rows += table.num_rows
         self.buffered_bytes += table.nbytes
-        # Büyük dokümanlarda satır sınırına gelmeden bayt sınırı dolar; o zaman tamponun tamamı yazılır.
+        # With large documents the byte limit fills before the row limit; then the whole buffer is written.
         if self.buffered_bytes >= self.max_buffer_bytes:
             self._flush_buffer()
             return
@@ -123,7 +123,7 @@ class DayWriter:
     def _flush(self, table: pa.Table) -> None:
         remote = f"{self.remote_dir}/{self.name_prefix}{self._count:05d}.parquet"
         self._count += 1
-        # Önceki dosya hâlâ yazılıyorsa bekle (hata varsa burada yükselir)
+        # Wait if the previous file is still being written (an error is raised here)
         while self._pending:
             self.files.append(self._pending.pop(0).result())
         self._pending.append(self._pool.submit(

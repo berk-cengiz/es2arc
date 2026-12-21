@@ -52,7 +52,7 @@ def test_object_lock_purge_and_retention(lock_storage):
     # Kilitli nesne silinemez; purge hata verir ve nesne kalır.
     until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=2)
     storage.lock_object(st, f"{st.bucket}/d/b.parquet", "governance", until)
-    with pytest.raises(RuntimeError, match="silinemedi"):
+    with pytest.raises(RuntimeError, match="could not delete"):
         storage.purge(st, f"{st.bucket}/d/")
     assert c.get_object(Bucket=st.bucket, Key="d/b.parquet")["Body"].read() == b"3"
 

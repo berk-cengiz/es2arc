@@ -1,4 +1,4 @@
-"""Elasticsearch 8.x okuma: bir günlük veriyi point-in-time + search_after ile sayfalar."""
+"""Elasticsearch 8.x reading: pages through one day of data with point-in-time + search_after."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from elasticsearch import ApiError, Elasticsearch
 from elasticsearch.serializer import JsonSerializer
 
 from .config import SourceConfig
+from .i18n import _
 
 log = logging.getLogger(__name__)
 
-# Son çözülen ES yanıtının ham boyutu (bayt). Yanıtı okuyan iş parçacığına özeldir: dilim okuması
-# kendi iş parçacığında sırayla istek atar, sayfa boyutunu buna göre ayarlar (Pacer.observe).
+# Raw size (bytes) of the last decoded ES response. Specific to the thread reading the response: a slice
+# read sends requests one after another in its own thread and sizes pages accordingly (Pacer.observe).
 _resp = threading.local()
 
 
@@ -27,7 +28,7 @@ def last_response_bytes() -> int | None:
 
 
 class OrjsonSerializer(JsonSerializer):
-    """ES yanıtlarını orjson ile çözer: büyük dokümanlarda standart json'dan ~3-5 kat hızlı."""
+    """Decodes ES responses with orjson: ~3-5x faster than standard json on large documents."""
 
     def json_loads(self, data: bytes):
         _resp.nbytes = len(data)
@@ -69,14 +70,14 @@ def connect_es(url: str, *, verify_certs: bool = True, ca_certs: str | None = No
 
 
 def day_window(day: dt.date) -> tuple[dt.datetime, dt.datetime]:
-    """Gün sınırları UTC'dir: [gün 00:00Z, ertesi gün 00:00Z)."""
+    """Day boundaries are UTC: [day 00:00Z, next day 00:00Z)."""
     start = dt.datetime.combine(day, dt.time.min, tzinfo=dt.timezone.utc)
     return start, start + dt.timedelta(days=1)
 
 
 def day_query(source: SourceConfig, day: dt.date,
               window: tuple[dt.datetime, dt.datetime] | None = None) -> dict:
-    """Günün (ya da günün bir zaman penceresinin) sorgusu: [start, end)."""
+    """Query for the day (or a time window of the day): [start, end)."""
     start, end = window or day_window(day)
     return {
         "range": {
@@ -90,23 +91,24 @@ def day_query(source: SourceConfig, day: dt.date,
 
 
 class IncompleteResultError(RuntimeError):
-    """ES bazı shard'lardan yanıt alamadı; sonuç eksik olabilir."""
+    """ES got no response from some shards; the result may be incomplete."""
 
 
 def agg(resp: dict, name: str) -> dict:
-    """Yanıttaki `name` toplaması. Desene uyan indeks yoksa ES `aggregations` alanını hiç
-    göndermez; o durumda boş sözlük döner ("veri yok"), KeyError değil."""
+    """The `name` aggregation in the response. If no index matches the pattern, ES does not send
+    `aggregations` at all; then an empty dict is returned ("no data"), not KeyError."""
     return (resp.get("aggregations") or {}).get(name) or {}
 
 
 def _check_shards(resp: dict, what: str) -> None:
-    # ES varsayılan olarak ulaşılamayan shard'ları sessizce atlar (ör. yeniden başlatma sırasında
-    # count=0 döner). Arşivde bu, dolu bir günün "boş" sayılması demektir; o yüzden hata sayılır.
+    # By default ES silently skips unreachable shards (e.g. returns count=0 during a restart).
+    # For the archive this means a full day counted as "empty"; so it is treated as an error.
     shards = resp.get("_shards") or {}
     if shards.get("failed"):
         reasons = {f.get("reason", {}).get("type", "?") for f in shards.get("failures", [])}
         raise IncompleteResultError(
-            f"{what}: {shards['failed']}/{shards.get('total')} shard yanıt vermedi ({', '.join(sorted(reasons))})")
+            _("{what}: {failed}/{total} shards did not respond ({reasons})", what=what,
+              failed=shards["failed"], total=shards.get("total"), reasons=", ".join(sorted(reasons))))
 
 
 def count_day(es: Elasticsearch, source: SourceConfig, day: dt.date) -> int:
@@ -116,11 +118,11 @@ def count_day(es: Elasticsearch, source: SourceConfig, day: dt.date) -> int:
 
 
 def estimate_es_bytes(es: Elasticsearch, source: SourceConfig, day: dt.date) -> int | None:
-    """Günün ES'te (birincil shard'larda) kapladığı yerin tahmini.
+    """Estimate of the space the day takes in ES (on primary shards).
 
-    Günün kayıtlarının bulunduğu her indeks için: o gündeki kayıt sayısı × indeksin ortalama belge
-    boyutu. Desenin geneli değil, ilgili indeksler kullanılır (eski indekslerde belgeler çok farklı
-    boyutta olabiliyor).
+    For each index holding the day's records: record count for that day × the index's average
+    document size. The relevant indices are used, not the pattern as a whole (documents in old
+    indices can be of very different size).
     """
     try:
         resp = es.search(index=source.indices, size=0, track_total_hits=False, query=day_query(source, day),
@@ -137,13 +139,13 @@ def estimate_es_bytes(es: Elasticsearch, source: SourceConfig, day: dt.date) -> 
             if docs:
                 total += per_index.get(r["index"], 0) * size / docs
         return int(total)
-    except Exception as exc:  # tahmin; alınamazsa aktarımı etkilemez
-        log.warning("ES boyut tahmini alınamadı: %s", exc)
+    except Exception as exc:  # an estimate; if unavailable it does not affect the export
+        log.warning("could not get ES size estimate: %s", exc)
         return None
 
 
 def hourly_counts(es: Elasticsearch, source: SourceConfig, day: dt.date) -> list[int]:
-    """Günün 24 saatlik kayıt sayıları (paralel okumada günü dengeli bölmek için)."""
+    """The day's record counts for each of 24 hours (to split the day evenly for parallel reads)."""
     resp = es.search(
         index=source.indices, size=0, track_total_hits=False, query=day_query(source, day),
         aggs={"h": {"date_histogram": {"field": source.timestamp_field, "fixed_interval": "1h",
@@ -158,7 +160,7 @@ def hourly_counts(es: Elasticsearch, source: SourceConfig, day: dt.date) -> list
 
 
 def split_day(day: dt.date, counts: list[int], parts: int) -> list[tuple[dt.datetime, dt.datetime]]:
-    """Günü kayıt sayısı yaklaşık eşit, ardışık ve günü tam kapsayan en fazla `parts` pencereye böler."""
+    """Splits the day into at most `parts` consecutive windows with roughly equal record counts, covering the whole day."""
     start, end = day_window(day)
     total = sum(counts)
     if parts <= 1 or total == 0:
@@ -173,7 +175,7 @@ def split_day(day: dt.date, counts: list[int], parts: int) -> list[tuple[dt.date
 
 
 def daily_counts(es: Elasticsearch, source: SourceConfig, first: dt.date, last: dt.date) -> dict[dt.date, int]:
-    """[first, last] günlerinin ES'teki kayıt sayıları (UTC gün; tek hafif toplama sorgusu)."""
+    """Record counts in ES for days [first, last] (UTC days; a single light aggregation query)."""
     start, _ = day_window(first)
     _, end = day_window(last)
     resp = es.search(
@@ -188,7 +190,7 @@ def daily_counts(es: Elasticsearch, source: SourceConfig, first: dt.date, last: 
 
 
 def oldest_day(es: Elasticsearch, source: SourceConfig) -> dt.date | None:
-    """Kaynağın ES'teki en eski kaydının günü (UTC). Veri yoksa None."""
+    """Day (UTC) of the source's oldest record in ES. None if there is no data."""
     resp = es.search(index=source.indices, size=0, track_total_hits=False,
                      aggs={"mn": {"min": {"field": source.timestamp_field}}})
     _check_shards(resp, "oldest_day")
@@ -197,17 +199,17 @@ def oldest_day(es: Elasticsearch, source: SourceConfig) -> dt.date | None:
 
 
 class Pacer:
-    """ES'ten okuma hızı. 429 (yük altında) gelince yavaşlar: paket yarıya iner (en az 100),
-    istekler arası bekleme ikiye katlanır (en az 0,2 sn, en çok 5 sn). Art arda `RECOVER_AFTER`
-    başarılı istekten sonra bir adım geri hızlanır; ES'in anlık sıkışması (heap circuit breaker)
-    günün geri kalanını saatlerce yavaş okumaya mahkûm etmez.
+    """Read pace from ES. Slows down on 429 (under load): the batch is halved (at least 100), the
+    delay between requests doubles (at least 0.2 s, at most 5 s). After `RECOVER_AFTER` successful
+    requests in a row it speeds up one step; a momentary ES squeeze (heap circuit breaker) does not
+    doom the rest of the day to hours of slow reading.
     """
 
     MIN_BATCH = 100
     MAX_THROTTLE_MS = 5000
     RECOVER_AFTER = 50
     DEFAULT_PAGE_MB = 128
-    GROW_AFTER = 10  # bayt sınırıyla küçüldükten sonra büyümek için art arda sığan sayfa sayısı
+    GROW_AFTER = 10  # number of consecutive fitting pages needed to grow after shrinking due to the byte limit
 
     def __init__(self, source: SourceConfig):
         self.base_batch = self.batch_size = source.batch_size
@@ -215,38 +217,38 @@ class Pacer:
         self.slowdowns = 0
         self.speedups = 0
         self._streak = 0
-        # Sayfa bayt sınırı: satır sayısı yetmiyor. Yan yana duran onlarca-yüzlerce MB'lık belgeler
-        # 100'lük sayfayı GB'larca yapabiliyor; dilim süreci bellek sınırını aşıp ölüyordu.
+        # Page byte limit: a row count is not enough. Adjacent documents of tens to hundreds of MB can
+        # make a 100-row page several GB; the slice process exceeded its memory limit and died.
         self.page_bytes = max(1, int(float(getattr(source, "max_page_mb", self.DEFAULT_PAGE_MB)) * 1024 * 1024))
-        self.byte_limit: int | None = None  # None: sayfa yalnız batch_size ile sınırlı
+        self.byte_limit: int | None = None  # None: the page is limited by batch_size only
         self.byte_shrinks = 0
         self.largest_page = 0
         self._fits = 0
 
     def size(self) -> int:
-        """İstenecek sayfa boyu: 429 kısması (batch_size) ve bayt sınırının küçüğü."""
+        """Page size to request: the smaller of the 429 throttle (batch_size) and the byte limit."""
         return self.batch_size if self.byte_limit is None else max(1, min(self.batch_size, self.byte_limit))
 
     def observe(self, n: int, nbytes: int | None) -> None:
-        """Gelen sayfanın boyutuna göre sonraki sayfanın satır sayısını ayarlar.
+        """Sets the next page's row count from the size of the page just received.
 
-        Sınırı aşan sayfadan sonra boy hemen küçülür (en az yarıya, tek belgeye kadar). Büyüme
-        yavaştır: art arda `GROW_AFTER` sayfa sığınca iki katına çıkar. Dev belgeler kümeler halinde
-        saatlere yayılabiliyor; hızlı büyüyen sayfa bir sonraki kümeye tam boyla girip yüzlerce MB
-        oluyordu.
+        After a page over the limit the size shrinks at once (at least by half, down to one document).
+        Growth is slow: it doubles after `GROW_AFTER` pages in a row fit. Huge documents can come in
+        clusters spread over hours; a quickly growing page hit the next cluster at full size and
+        reached hundreds of MB.
         """
         if not n or not nbytes:
             return
         self.largest_page = max(self.largest_page, nbytes)
         cur = self.size()
-        fit = max(1, int(self.page_bytes * n // nbytes))  # ortalama belge boyuna göre sığan
+        fit = max(1, int(self.page_bytes * n // nbytes))  # what fits given the average document size
         if nbytes > self.page_bytes:
             self._fits = 0
             new = max(1, min(cur // 2, fit))
             if new < cur:
                 self.byte_shrinks += 1
                 if self.byte_shrinks == 1 or new == 1:
-                    log.warning("büyük sayfa (%d MB, %d belge): sayfa boyu %d -> %d",
+                    log.warning("large page (%d MB, %d docs): page size %d -> %d",
                                 nbytes >> 20, n, cur, new)
         else:
             self._fits += 1
@@ -261,11 +263,11 @@ class Pacer:
         self._streak = 0
         self.batch_size = max(self.MIN_BATCH, self.batch_size // 2)
         self.throttle_ms = min(self.MAX_THROTTLE_MS, max(200, self.throttle_ms * 2))
-        log.warning("ES yük altında (429): yavaşlanıyor -> paket %d, bekleme %d ms",
+        log.warning("ES under load (429): slowing down -> batch %d, delay %d ms",
                     self.batch_size, self.throttle_ms)
 
     def ok(self) -> None:
-        """Başarılı istek; yavaşlamışsa yeterince sakin geçen süreden sonra bir adım hızlanır."""
+        """Successful request; if slowed down, speeds up one step after a long enough calm period."""
         if self.batch_size >= self.base_batch and self.throttle_ms <= self.base_throttle:
             return
         self._streak += 1
@@ -276,7 +278,7 @@ class Pacer:
         self.batch_size = min(self.base_batch, self.batch_size * 2)
         throttle = self.throttle_ms // 2
         self.throttle_ms = self.base_throttle if throttle < 200 else max(self.base_throttle, throttle)
-        log.warning("ES sakin: hızlanıyor -> paket %d, bekleme %d ms", self.batch_size, self.throttle_ms)
+        log.warning("ES calm: speeding up -> batch %d, delay %d ms", self.batch_size, self.throttle_ms)
 
     def pause(self) -> None:
         if self.throttle_ms:
@@ -285,8 +287,8 @@ class Pacer:
 
 def _search_with_backoff(es: Elasticsearch, body: dict, source: SourceConfig,
                          pacer: Pacer | None = None) -> dict:
-    """ES yük altındaysa (429 circuit breaker / too many requests) yavaşlayıp artan aralıklarla
-    yeniden dener: 2s, 4s, 8s ... en fazla 120s. Hata hemen tekrar denenmez.
+    """If ES is under load (429 circuit breaker / too many requests), slows down and retries at
+    growing intervals: 2s, 4s, 8s ... at most 120s. Errors are not retried immediately.
     """
     delay = 2.0
     for attempt in range(1, source.max_retries + 1):
@@ -301,17 +303,17 @@ def _search_with_backoff(es: Elasticsearch, body: dict, source: SourceConfig,
             if pacer is not None:
                 pacer.slow_down()
                 body["size"] = pacer.size()
-            log.warning("429: %.0fs sonra yeniden denenecek (%d/%d)", delay, attempt, source.max_retries)
+            log.warning("429: retrying in %.0fs (%d/%d)", delay, attempt, source.max_retries)
             time.sleep(delay)
             delay = min(delay * 2, 120)
     raise AssertionError("unreachable")
 
 
-MAX_PIT_INDICES = 50  # indeks adları URL'de gider (ES sınırı 4 KB); fazlasında desen kullanılır
+MAX_PIT_INDICES = 50  # index names go in the URL (ES limit 4 KB); beyond this the pattern is used
 
 
 def day_indices(es: Elasticsearch, source: SourceConfig, day: dt.date) -> str:
-    """Günün kayıtlarının bulunduğu indeksler (virgüllü); bulunamazsa ya da çok fazlaysa desen."""
+    """Indices holding the day's records (comma-separated); the pattern if none are found or there are too many."""
     resp = es.search(index=source.indices, size=0, track_total_hits=False, query=day_query(source, day),
                      aggs={"i": {"terms": {"field": "_index", "size": MAX_PIT_INDICES + 1}}})
     _check_shards(resp, "day_indices")
@@ -321,43 +323,43 @@ def day_indices(es: Elasticsearch, source: SourceConfig, day: dt.date) -> str:
 
 
 def open_pit(es: Elasticsearch, source: SourceConfig, day: dt.date, keep_alive: str = "5m") -> str:
-    """Yalnız günün indekslerini kapsayan PIT açar. Desenin tamamını kapsasaydı, okuma sürerken
-    otomatik silinen arşivlenmiş bir indeks günün okumasını 503 ile düşürürdü (iş 52650). Günün
-    kendi indeksi, gün doğrulanmadan silinmez (bkz. maintenance.py)."""
+    """Opens a PIT covering only the day's indices. If it covered the whole pattern, an archived index
+    deleted automatically during the read would fail the day's read with 503 (job 52650). The day's
+    own index is not deleted before the day is verified (see maintenance.py)."""
     return es.open_point_in_time(index=day_indices(es, source, day), keep_alive=keep_alive)["id"]
 
 
 def close_pit(es: Elasticsearch, pit_id: str) -> None:
     try:
         es.close_point_in_time(id=pit_id)
-    except Exception:  # PIT zaten süresi dolmuş olabilir; keep_alive sonunda ES kendisi kapatır
+    except Exception:  # the PIT may have expired already; ES closes it itself after keep_alive
         pass
 
 
 STEP_MIN = dt.timedelta(minutes=1)
 STEP_MAX = dt.timedelta(hours=1)
-STEP_PAGES = 100  # bir aralıkta bu kadar sayfa okununca aralık, kalınan yerden daraltılır
+STEP_PAGES = 100  # after this many pages in one interval, the interval is narrowed from where reading stopped
 
 
 def iter_day_batches(es: Elasticsearch, source: SourceConfig, day: dt.date,
                      keep_alive: str = "5m", pacer: Pacer | None = None, *,
                      pit_id: str | None = None,
                      window: tuple[dt.datetime, dt.datetime] | None = None) -> Iterator[list[dict]]:
-    """Günün dokümanlarını zaman sırasıyla, `batch_size`'lık listeler halinde verir.
+    """Yields the day's documents in time order, in lists of `batch_size`.
 
-    PIT, okuma boyunca tutarlı bir görüntü sağlar; `_shard_doc` ile sıralama eşit
-    zaman damgalı dokümanlarda tekrar / atlama olmamasını garanti eder.
+    The PIT gives a consistent view throughout the read; sorting by `_shard_doc` guarantees no
+    duplicates / skips among documents with equal timestamps.
 
-    Pencere, ardışık kısa zaman aralıklarıyla okunur. Tek sorguda search_after ile ilerlemek, ES'e
-    her sayfada önceden okunanları yeniden taratıyordu: 110M kayıtlık günde sayfa süresi 0,25 sn'den
-    6 sn'ye çıkıyordu. Aralık seyrek saatlerde uzar, yoğun saatlerde kısalır.
+    The window is read in consecutive short time intervals. Advancing with search_after in a single
+    query made ES rescan what was already read on every page: on a 110M-record day the page time
+    grew from 0.25 s to 6 s. The interval grows in sparse hours and shrinks in busy hours.
     """
     pacer = pacer or Pacer(source)
     own_pit = pit_id is None
     if own_pit:
         pit_id = open_pit(es, source, day, keep_alive)
     try:
-        # numeric_type=date: date_nanos alanlarında da sıralama değeri epoch ms olur.
+        # numeric_type=date: the sort value is epoch ms for date_nanos fields too.
         sort = [
             {source.timestamp_field: {"order": "asc", "numeric_type": "date"}},
             {"_shard_doc": "asc"},
@@ -389,14 +391,14 @@ def iter_day_batches(es: Elasticsearch, source: SourceConfig, day: dt.date,
                     search_after = hits[-1]["sort"]
                     pages += 1
                     pacer.pause()
-                if len(hits) < body["size"]:  # aralık bitti (429'da size küçülür; gönderilen esas)
+                if len(hits) < body["size"]:  # interval done (size shrinks on 429; the size sent is what counts)
                     lo, search_after = hi, None
                     if pages <= 1:
                         step = min(step * 4, STEP_MAX)
                     break
                 if pages >= STEP_PAGES and step > STEP_MIN:
-                    # Yoğun saate girildi: kalınan andan daha kısa aralıkla sürer. O ana ait okunmuş
-                    # kayıtları search_after eler.
+                    # Entered a busy hour: continue from the current moment with a shorter interval.
+                    # search_after filters out already-read records of that moment.
                     lo = dt.datetime.fromtimestamp(search_after[0] // 1000, dt.timezone.utc) \
                         + dt.timedelta(milliseconds=search_after[0] % 1000)
                     step = max(step / 4, STEP_MIN)
@@ -407,7 +409,7 @@ def iter_day_batches(es: Elasticsearch, source: SourceConfig, day: dt.date,
 
 
 def prefetch(it: Iterator, depth: int = 2) -> Iterator:
-    """`it`'i arka plan iş parçacığında ilerletir: ES'ten sonraki sayfa beklenirken öncekisi işlenir."""
+    """Advances `it` in a background thread: the previous page is processed while the next one is awaited from ES."""
     q: queue.Queue = queue.Queue(maxsize=depth)
     done = object()
     stop = threading.Event()
@@ -424,7 +426,7 @@ def prefetch(it: Iterator, depth: int = 2) -> Iterator:
                 if stop.is_set():
                     return
             q.put(("end", done))
-        except BaseException as exc:  # hata ana iş parçacığında yeniden yükseltilir
+        except BaseException as exc:  # the error is re-raised in the main thread
             q.put(("error", exc))
 
     t = threading.Thread(target=run, name="es-prefetch", daemon=True)

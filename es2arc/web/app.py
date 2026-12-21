@@ -1,11 +1,11 @@
-"""es2arc web API'si ve React arayüzünün sunulması.
+"""es2arc web API and serving of the React UI.
 
-Güvenlik:
-- Oturum httpOnly + SameSite=Strict çerezde; veri değiştiren her istek ayrıca
-  `X-Requested-With: es2arc` başlığı ister (başka siteden form ile istek atılamaz).
-- Serbest SQL web'e açık değildir (DuckDB üzerinden sunucu dosyaları okunabilirdi);
-  arama yalnızca yapılandırılmış filtrelerle yapılır ve her arama kişi adıyla kaydedilir.
-- Arama/durum: viewer ve admin. İş başlatma, tenant/kullanıcı yönetimi, kayıtlar: yalnızca admin.
+Security:
+- The session is in an httpOnly + SameSite=Strict cookie; every request that changes data also
+  requires the `X-Requested-With: es2arc` header (no requests via forms from other sites).
+- Free SQL is not exposed to the web (server files could be read through DuckDB);
+  search uses only structured filters, and every search is logged with the user's name.
+- Search/status: viewer and admin. Starting jobs, tenant/user management, logs: admin only.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from .. import __version__, accounts, catalog, storage, tasks
 from ..config import TenantConfig
+from ..i18n import _, current_lang, set_request_lang, use_lang
 from .. import search as search_mod
 from ..search import SearchBusy, SearchFilter, run_query, run_search
 
@@ -37,31 +38,33 @@ log = logging.getLogger(__name__)
 COOKIE = "es2arc_session"
 CSRF_HEADER = "x-requested-with"
 STATIC_DIR = Path(__file__).parent / "static"
-MAX_TEXT_DAYS = 31        # serbest metin her günü baştan sona okur (~1 dk/gün)
-MAX_UNFILTERED_DAYS = 31  # filtresiz arama da tüm satırları tarar
+MAX_TEXT_DAYS = 31        # free text reads every day from start to end (~1 min/day)
+MAX_UNFILTERED_DAYS = 31  # a search without filters also scans all rows
 MAX_LIMIT = 5000
 MAX_EXPORT = 100_000
 SEARCH_COLUMNS = ["ts", "date", "source", "app", "host", "level", "src_ip", "user", "action", "url",
                   "status", "trace_id", "message", "es_index", "es_id"]
 
-# API şeması/belgeleri yayınlanmaz (uç nokta listesi dışarıya açılmasın)
+# The API schema/docs are not published (do not expose the endpoint list)
 app = FastAPI(title="es2arc", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.on_event("startup")
 def _warm_overview() -> None:
-    """Açılış sayfası verisini web başlarken arka planda hesapla; ilk ziyaret beklemesin."""
+    """Compute the home page data in the background when the web starts, so the first visit does not wait."""
     from ..overview import _refresh_in_background
     _refresh_in_background()
 
 
-# --- güvenlik ----------------------------------------------------------------
+# --- security ----------------------------------------------------------------
 
 @app.middleware("http")
 async def csrf_and_headers(request: Request, call_next):
+    # Message language of this request: the UI sends its own language (see es2arc/i18n.py).
+    set_request_lang(request.headers.get("x-es2arc-lang"))
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/"):
         if request.headers.get(CSRF_HEADER) != "es2arc":
-            return Response('{"detail":"eksik istek başlığı"}', status_code=403,
+            return Response(json.dumps({"detail": _("missing request header")}), status_code=403,
                             media_type="application/json")
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -75,13 +78,13 @@ async def csrf_and_headers(request: Request, call_next):
     return response
 
 
-# Arayüz yalnız kendi kaynaklarını kullanır; Mantine satır içi stil ürettiği için style-src 'unsafe-inline'.
+# The UI only uses its own resources; style-src 'unsafe-inline' because Mantine generates inline styles.
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
 
 class _LoginThrottle:
-    """Aynı kullanıcı adına art arda hatalı girişte kısa süreli kilit."""
+    """Short lockout after repeated failed logins for the same username."""
 
     def __init__(self, limit: int = 5, lock_seconds: int = 300):
         self.limit, self.lock_seconds = limit, lock_seconds
@@ -95,7 +98,7 @@ class _LoginThrottle:
 
     def fail(self, username: str) -> None:
         with self.lock:
-            fails, _ = self.state.get(username, (0, 0.0))
+            fails, _until = self.state.get(username, (0, 0.0))
             self.state[username] = (fails + 1, time.monotonic() + self.lock_seconds)
 
     def reset(self, username: str) -> None:
@@ -110,13 +113,13 @@ def current_user(request: Request) -> dict:
     token = request.cookies.get(COOKIE)
     user = accounts.session_user(token) if token else None
     if not user:
-        raise HTTPException(401, "oturum açın")
+        raise HTTPException(401, _("please sign in"))
     return user
 
 
 def require_admin(user: Annotated[dict, Depends(current_user)]) -> dict:
     if user["role"] != "admin":
-        raise HTTPException(403, "bu işlem için yönetici yetkisi gerekir")
+        raise HTTPException(403, _("admin rights are required for this operation"))
     return user
 
 
@@ -128,10 +131,10 @@ def _tenant(tenant_id: str) -> TenantConfig:
     try:
         return catalog.get_tenant(tenant_id)
     except KeyError:
-        raise HTTPException(404, f"tenant bulunamadı: {tenant_id}") from None
+        raise HTTPException(404, _("tenant not found: {tenant}", tenant=tenant_id)) from None
 
 
-# --- oturum ------------------------------------------------------------------
+# --- session ------------------------------------------------------------------
 
 class LoginBody(BaseModel):
     username: str
@@ -142,13 +145,13 @@ class LoginBody(BaseModel):
 def login(body: LoginBody, request: Request, response: Response) -> dict:
     username = body.username.strip().lower()
     if throttle.blocked(username):
-        raise HTTPException(429, "çok fazla hatalı deneme, birkaç dakika sonra tekrar deneyin")
+        raise HTTPException(429, _("too many failed attempts, try again in a few minutes"))
     user = accounts.authenticate(username, body.password)
     if not user:
         throttle.fail(username)
         catalog.log_activity(username or "?", "login_failed",
                              {"ip": request.client.host if request.client else None})
-        raise HTTPException(401, "kullanıcı adı veya şifre hatalı")
+        raise HTTPException(401, _("wrong username or password"))
     throttle.reset(username)
     token = accounts.create_session(user["username"])
     response.set_cookie(COOKIE, token, httponly=True, samesite="strict",
@@ -185,7 +188,7 @@ class LayoutBody(BaseModel):
 
 @app.get("/api/me/layout/{page}")
 def get_layout(page: Literal["overview"], user: User) -> dict:
-    """Kullanıcının sayfa düzeni (Genel bakış kartlarının sırası, genişliği, görünürlüğü)."""
+    """The user's page layout (order, width and visibility of the Overview cards)."""
     with catalog.connect() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=%s", (f"layout:{page}:{user['username']}",)).fetchone()
     return row["value"] if row else {"items": None}
@@ -227,15 +230,15 @@ def _secrets_available() -> bool:
 
 @app.get("/api/archive-range")
 def archive_range(user: User, tenant: str, source: str | None = None) -> dict:
-    """Aramada 'tüm arşiv' / 'son gün' seçimleri için arşivin ilk ve son günü."""
+    """First and last day of the archive, for the 'whole archive' / 'last day' choices in search."""
     return catalog.archive_bounds(tenant, source or None)
 
 
-# --- tenant'lar --------------------------------------------------------------
+# --- tenants --------------------------------------------------------------
 
 @app.get("/api/tenants")
 def tenants(user: User) -> list[dict]:
-    """Seçim kutuları için özet (tüm kullanıcılar)."""
+    """Summary for select boxes (all users)."""
     out = []
     for t in catalog.list_tenants():
         cfg = catalog.get_tenant(t["id"])
@@ -261,46 +264,47 @@ def tenant_create(cfg: TenantConfig, user: Admin) -> dict:
         catalog.get_tenant(cfg.id)
     except KeyError:
         return _save_tenant(cfg, user, "tenant_create")
-    raise HTTPException(409, f"tenant zaten var: {cfg.id}")
+    raise HTTPException(409, _("tenant already exists: {tenant}", tenant=cfg.id))
 
 
 @app.put("/api/tenants/{tenant_id}")
 def tenant_update(tenant_id: str, cfg: TenantConfig, user: Admin) -> dict:
     if cfg.id != tenant_id:
-        raise HTTPException(400, "tenant id değiştirilemez")
+        raise HTTPException(400, _("tenant id cannot be changed"))
     existing = _tenant(tenant_id)
     removed = {s.name for s in existing.sources} - {s.name for s in cfg.sources}
     if removed:
-        raise HTTPException(400, "kaynak silinemez (iş geçmişi korunur): " + ", ".join(sorted(removed)))
+        raise HTTPException(400, _("sources cannot be deleted (job history is kept): {names}",
+                                    names=", ".join(sorted(removed))))
     return _save_tenant(cfg, user, "tenant_update")
 
 
-# --- yeni proje sihirbazı: ES keşfi ve kurulum ----------------------------------
+# --- new project wizard: ES discovery and setup ----------------------------------
 
 class ConnBody(BaseModel):
     url: str = Field(min_length=4, max_length=500)
     verify_certs: bool = True
     auth_type: Literal["none", "basic", "api_key"] = "basic"
     username: str | None = Field(default=None, max_length=200)
-    # Şifre / API anahtarı. Boşsa (mevcut projeye kaynak eklerken) projenin bu ES için kayıtlı şifresi kullanılır.
+    # Password / API key. If empty (when adding sources to an existing project), the project's stored password for this ES is used.
     secret: str | None = Field(default=None, max_length=1000)
     tenant: str | None = None
 
 
 def _conn_auth(c: ConnBody) -> tuple[tuple[str | None, str | None] | None, str | None, "AuthConfig | None"]:
-    """(basic, api_key, mevcut AuthConfig): ES'e bağlanmak için kimlik. Değer API yanıtına hiç girmez."""
+    """(basic, api_key, existing AuthConfig): credentials to connect to ES. The value never enters an API response."""
     from ..config import AuthConfig
     if c.auth_type == "none":
         return None, None, AuthConfig()
     existing = None
     if not c.secret and not c.tenant:
-        raise HTTPException(400, "şifre / API anahtarı gerekli")
+        raise HTTPException(400, _("password / API key required"))
     if not c.secret and c.tenant:
         t = _tenant(c.tenant)
         url = c.url.rstrip("/")
         existing = next((s.auth for s in t.sources if s.url.rstrip("/") == url and s.auth.type == c.auth_type), None)
         if existing is None:
-            raise HTTPException(400, "bu ES için projede kayıtlı şifre yok; şifreyi girin")
+            raise HTTPException(400, _("no stored password for this ES in the project; enter the password"))
     try:
         if c.auth_type == "basic":
             pw = c.secret or existing.password()
@@ -316,11 +320,12 @@ _discoveries_lock = threading.Lock()
 
 @app.post("/api/discover")
 def discover_start(body: ConnBody, user: Admin) -> dict:
-    """ES keşfini arka planda başlatır (büyük kümelerde 1-2 dk sürebilir); sonucu GET ile alınır."""
+    """Starts ES discovery in the background (may take 1-2 min on large clusters); the result is fetched with GET."""
     import secrets as pysecrets
     from ..discover import discover
     from ..es_source import connect_es
-    basic, api_key, _ = _conn_auth(body)
+    basic, api_key, _auth = _conn_auth(body)
+    lang = current_lang()  # the thread does not inherit the request's language
     job = pysecrets.token_urlsafe(12)
     state = {"id": job, "status": "running", "started_at": dt.datetime.now(dt.timezone.utc), "user": user["username"],
              "url": body.url}
@@ -339,13 +344,17 @@ def discover_start(body: ConnBody, user: Admin) -> dict:
             state["result"] = discover(es)
             state["status"] = "done"
         except AuthenticationException:
-            state.update(status="failed", error="Kullanıcı adı ya da şifre hatalı (ES girişi reddetti).")
+            with use_lang(lang):
+                state.update(status="failed", error=_("Wrong username or password (ES rejected the login)."))
         except AuthorizationException as exc:
-            state.update(status="failed", error=f"Kullanıcının yetkisi yetmiyor: {exc.message}")
+            with use_lang(lang):
+                state.update(status="failed", error=_("The user lacks the required privileges: {message}",
+                                                      message=exc.message))
         except EsConnectionError as exc:
-            state.update(status="failed", error=f"ES'e ulaşılamadı: {str(exc)[:300]}")
+            with use_lang(lang):
+                state.update(status="failed", error=_("Could not reach ES: {error}", error=str(exc)[:300]))
         except Exception as exc:
-            log.exception("keşif başarısız: %s", body.url)
+            log.exception("discovery failed: %s", body.url)
             state.update(status="failed", error=str(exc)[:500])
         finally:
             state["finished_at"] = dt.datetime.now(dt.timezone.utc)
@@ -360,7 +369,7 @@ def discover_start(body: ConnBody, user: Admin) -> dict:
 def discover_status(job: str, user: Admin) -> dict:
     state = _discoveries.get(job)
     if not state:
-        raise HTTPException(404, "keşif bulunamadı (süresi dolmuş olabilir)")
+        raise HTTPException(404, _("discovery not found (it may have expired)"))
     return {k: v for k, v in state.items() if k != "user"}
 
 
@@ -392,8 +401,8 @@ class WizardBody(BaseModel):
 
 @app.post("/api/wizard/apply")
 def wizard_apply(body: WizardBody, user: Admin) -> dict:
-    """Sihirbazın son adımı: şifreyi şifreli saklar, kaynakları (gece arşivleme kapalı) oluşturur ve
-    istenirse her kaynak için bir deneme günü aktarımı (ardından sıkıştırma + kilit) başlatır."""
+    """Last step of the wizard: stores the password encrypted, creates the sources (nightly archiving off) and,
+    if requested, starts a test-day export for each source (followed by compaction + lock)."""
     from .. import secrets
     from ..config import AuthConfig, SourceConfig
     c = body.connection
@@ -401,12 +410,12 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
     if body.new_tenant:
         try:
             catalog.get_tenant(tid)
-            raise HTTPException(409, f"proje zaten var: {tid}")
+            raise HTTPException(409, _("project already exists: {tenant}", tenant=tid))
         except KeyError:
             pass
         templates = catalog.list_tenants()
         if not templates:
-            raise HTTPException(400, "ilk proje Projeler ekranından (depolama ayarlarıyla) oluşturulmalı")
+            raise HTTPException(400, _("the first project must be created on the Projects screen (with storage settings)"))
         base = catalog.get_tenant(templates[0]["id"]).storage
         tenant_dict = {
             "id": tid, "name": body.tenant_name or tid, "notes": body.notes,
@@ -421,20 +430,20 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
     names = [s.name for s in body.sources]
     dup = sorted({n for n in names if names.count(n) > 1} | (set(names) & existing_names))
     if dup:
-        raise HTTPException(400, "kaynak adı zaten kullanılıyor: " + ", ".join(dup))
+        raise HTTPException(400, _("source name already in use: {names}", names=", ".join(dup)))
     today = dt.datetime.now(dt.timezone.utc).date()
     bad = [s.name for s in body.sources if s.test_day and s.test_day >= today]
     if bad:
-        raise HTTPException(400, "deneme günü dünden eski olmalı (UTC): " + ", ".join(bad))
+        raise HTTPException(400, _("test day must be before today (UTC): {names}", names=", ".join(bad)))
 
-    # Kimlik: yeni girilen şifre katalogda şifreli saklanır; boşsa projedeki kayıtlı kimlik kullanılır
+    # Credentials: a newly entered password is stored encrypted in the catalog; if empty, the project's stored credentials are used
     basic, api_key, existing_auth = _conn_auth(c)
     _check_overlaps(c, basic, api_key, body.sources, tenant_dict["sources"])
     if c.auth_type == "none":
         auth = AuthConfig()
     elif c.secret:
         if not secrets.available():
-            raise HTTPException(400, "sunucuda ES2ARC_SECRET_KEY tanımlı değil: şifre saklanamaz")
+            raise HTTPException(400, _("ES2ARC_SECRET_KEY is not set on the server: passwords cannot be stored"))
         ref = secrets.es_name(tid, c.url)
         secrets.put(ref, c.secret, user["username"])
         auth = (AuthConfig(type="basic", username=c.username, password_secret=ref) if c.auth_type == "basic"
@@ -449,7 +458,7 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
             "verify_certs": c.verify_certs, "batch_size": s.batch_size, "max_file_mb": s.max_file_mb,
             "parallel_slices": s.parallel_slices,
             "blobs": {"mode": "note", "when": "recompact", "keep_kinds": []},
-            # Deneme sonuçları görülene kadar gece arşivleme kapalı; açılınca ES'teki en eski günden başlar
+            # Nightly archiving stays off until the test results are seen; once enabled it starts from the oldest day in ES
             "schedule": {"enabled": False, "window_start": "01:00", "window_end": "06:00",
                          "timezone": "Europe/Istanbul", "weekend_start": "00:00", "weekend_end": "23:59",
                          "backfill_all": True, "weekly_deep_verify": True},
@@ -473,8 +482,8 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
 
 
 def _check_overlaps(c: ConnBody, basic, api_key, new: list[WizardSource], existing: list[dict]) -> None:
-    """Yeni kaynakların desenleri, aynı ES'teki mevcut ya da birbirlerinin indekslerini kapsamamalı:
-    aynı veri iki kaynakta iki kez arşivlenir (desen metni farklı olsa da, ör. `x-*` ile `x-20*`)."""
+    """The new sources' patterns must not cover indices of existing sources on the same ES or of each other:
+    the same data would be archived twice by two sources (even if the pattern text differs, e.g. `x-*` and `x-20*`)."""
     from ..es_source import connect_es
     url = c.url.rstrip("/")
     same_es = [(s["name"], s["indices"]) for s in existing if s["url"].rstrip("/") == url]
@@ -489,17 +498,18 @@ def _check_overlaps(c: ConnBody, basic, api_key, new: list[WizardSource], existi
             rows = es.cat.indices(index=s.indices, h="index", format="json", expand_wildcards="open")
             hit = sorted({owners[r["index"]] for r in rows if r["index"] in owners})
             if hit:
-                problems.append(f"{s.name} ({s.indices}): indeksleri zaten {', '.join(hit)} kaynağında")
+                problems.append(_("{source} ({indices}): its indices already belong to source {owners}",
+                                   source=s.name, indices=s.indices, owners=", ".join(hit)))
             for r in rows:
                 owners.setdefault(r["index"], s.name)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(400, f"ES'te desenler denetlenemedi: {str(exc)[:300]}")
+        raise HTTPException(400, _("Could not check the patterns on ES: {error}", error=str(exc)[:300]))
     finally:
         es.close()
     if problems:
-        raise HTTPException(409, "Aynı veri iki kez arşivlenirdi: " + "; ".join(problems))
+        raise HTTPException(409, _("The same data would be archived twice: {problems}", problems="; ".join(problems)))
 
 
 class EsSecretBody(BaseModel):
@@ -510,17 +520,17 @@ class EsSecretBody(BaseModel):
 
 @app.post("/api/tenants/{tenant_id}/es-secret")
 def tenant_es_secret(tenant_id: str, body: EsSecretBody, user: Admin) -> dict:
-    """Projenin bir ES'inin şifresini (ya da API anahtarını) değiştirir; o ES'i kullanan bütün kaynaklar
-    katalogdaki şifreli kayda bağlanır. Değer geri okunamaz."""
+    """Changes the password (or API key) of one of the project's ES clusters; all sources using that ES
+    are linked to the encrypted record in the catalog. The value cannot be read back."""
     from .. import secrets
     if not secrets.available():
-        raise HTTPException(400, "sunucuda ES2ARC_SECRET_KEY tanımlı değil: şifre saklanamaz")
+        raise HTTPException(400, _("ES2ARC_SECRET_KEY is not set on the server: passwords cannot be stored"))
     cfg = _tenant(tenant_id)
     url = body.url.rstrip("/")
     want = "basic" if body.kind == "password" else "api_key"
     targets = [s for s in cfg.sources if s.url.rstrip("/") == url and s.auth.type == want]
     if not targets:
-        raise HTTPException(400, "bu adresi ve kimlik türünü kullanan kaynak yok")
+        raise HTTPException(400, _("no source uses this address and credential type"))
     ref = secrets.es_name(tenant_id, url)
     secrets.put(ref, body.value, user["username"])
     for s in targets:
@@ -531,7 +541,7 @@ def tenant_es_secret(tenant_id: str, body: EsSecretBody, user: Admin) -> dict:
     return _save_tenant(cfg, user, "tenant_es_secret")
 
 
-# --- durum -------------------------------------------------------------------
+# --- status -------------------------------------------------------------------
 
 @app.get("/api/summary")
 def summary(user: User) -> list[dict]:
@@ -540,21 +550,21 @@ def summary(user: User) -> list[dict]:
 
 @app.get("/api/overview")
 def overview(user: User) -> dict:
-    """Açılış sayfası: özet, dikkat gerektirenler, çalışan işler, güncellik, grafik, depolama."""
+    """Home page: summary, items needing attention, running jobs, freshness, chart, storage."""
     from ..overview import cached_build
     return cached_build()
 
 
 @app.get("/api/resources")
 def resources(user: User, days: int = Query(7, ge=1, le=90)) -> dict:
-    """Konteynerlerin bellek / CPU geçmişi (saatlik) ve bellek eğilimi."""
+    """Memory / CPU history of the containers (hourly) and the memory trend."""
     from ..resources import series
     return series(days)
 
 
 @app.get("/api/es-load")
 def es_load_status(user: User) -> list[dict]:
-    """Zamanlayıcının ölçtüğü ES yükü ve uyguladığı dilim sınırı (ES başına)."""
+    """ES load measured by the scheduler and the slice limit it applies (per ES)."""
     from ..es_load import SETTING
     from ..scheduler import _setting
     users: dict[str, set[str]] = {}
@@ -580,7 +590,7 @@ class IntegrityBody(BaseModel):
 
 @app.post("/api/reports/integrity", response_model=None)
 def integrity_report(body: IntegrityBody, user: User) -> dict | StreamingResponse:
-    """Aylık bütünlük raporu (JSON ya da CSV). Rapor alınması etkinlik kaydına yazılır."""
+    """Monthly integrity report (JSON or CSV). Taking a report is written to the activity log."""
     from ..report import COLUMNS, integrity
     t, src = _source_of(body.tenant, body.source)
     rep = integrity(t, src, body.month)
@@ -589,19 +599,21 @@ def integrity_report(body: IntegrityBody, user: User) -> dict | StreamingRespons
     if body.format == "json":
         return rep
     buf = io.StringIO()
-    buf.write("\ufeff")  # Excel'in UTF-8'i tanıması için
+    buf.write("\ufeff")  # so that Excel recognizes UTF-8
     w = csv.writer(buf)
     s = rep["summary"]
-    w.writerow(["es2arc bütünlük raporu", f"{rep['tenant_name']} / {rep['source']}", rep["month"]])
-    w.writerow(["oluşturma", rep["generated_at"], "WORM", rep["lock_policy"], "saklama (yıl)", rep["archive_years"]])
-    w.writerow(["eksiksiz", "evet" if s["complete"] else "hayır", "verisi olan gün", s["days_with_data"],
-                "doğrulanmış", s["verified"], "kilitli", s["locked"], "arşivlenmemiş", s["not_archived"],
-                "hatalı", s["failed"], "sayı uyuşmazlığı", s["count_mismatch"], "SHA-256 tamam", s["deep_ok"]])
+    w.writerow([_("es2arc integrity report"), f"{rep['tenant_name']} / {rep['source']}", rep["month"]])
+    w.writerow([_("generated at"), rep["generated_at"], "WORM", rep["lock_policy"], _("retention (years)"),
+                rep["archive_years"]])
+    w.writerow([_("no gaps"), _("yes") if s["complete"] else _("no"), _("days with data"), s["days_with_data"],
+                _("verified days"), s["verified"], _("locked days"), s["locked"], _("days not archived"),
+                s["not_archived"], _("failed days"), s["failed"], _("count mismatches"), s["count_mismatch"],
+                _("SHA-256 OK"), s["deep_ok"]])
     w.writerow([])
     w.writerow(COLUMNS)
     for r in rep["rows"]:
         w.writerow(["" if r[c] is None else r[c] for c in COLUMNS])
-    name = f"es2arc-butunluk-{t.id}-{src.name}-{body.month}.csv"
+    name = _("es2arc-integrity-{tenant}-{source}-{month}.csv", tenant=t.id, source=src.name, month=body.month)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -619,14 +631,14 @@ def storage_capacity(body: CapacityBody, user: Admin) -> dict:
     return result
 
 
-# --- ES bakımı ----------------------------------------------------------------
+# --- ES maintenance ----------------------------------------------------------------
 
 def _source_of(tenant_id: str, source_name: str):
     t = _tenant(tenant_id)
     try:
         return t, t.source(source_name)
     except KeyError:
-        raise HTTPException(404, f"kaynak bulunamadı: {source_name}") from None
+        raise HTTPException(404, _("source not found: {source}", source=source_name)) from None
 
 
 @app.get("/api/maintenance")
@@ -661,7 +673,7 @@ def maintenance_refresh(body: MaintSource, user: Admin) -> dict:
     try:
         n = maintenance.refresh(t, src)
     except Exception as exc:
-        raise HTTPException(502, f"ES'ten okunamadı: {exc}") from None
+        raise HTTPException(502, _("Could not read from ES: {error}", error=exc)) from None
     return {"recomputed": n}
 
 
@@ -674,7 +686,7 @@ class MaintDelete(MaintSource):
 def maintenance_delete(body: MaintDelete, user: Admin) -> dict:
     from .. import maintenance
     if body.confirm != body.index:
-        raise HTTPException(400, "onay için indeks adını aynen yazın")
+        raise HTTPException(400, _("type the index name exactly to confirm"))
     t, src = _source_of(body.tenant, body.source)
     try:
         ev = maintenance.delete_index(t, src, body.index, user["username"])
@@ -696,7 +708,7 @@ def maintenance_replicas(body: MaintReplicas, user: Admin) -> dict:
 
 @app.get("/api/alerts")
 def alerts(user: User) -> list[dict]:
-    """ES'ten silinmesine 7 günden az kalmış, arşivlenmemiş günler."""
+    """Days not archived yet that are less than 7 days away from deletion in ES."""
     from ..scheduler import at_risk
     return at_risk()
 
@@ -704,16 +716,16 @@ def alerts(user: User) -> list[dict]:
 @app.get("/api/calendar")
 def calendar(user: User, tenant: str, date_from: dt.date, date_to: dt.date,
              source: str | None = None) -> list[dict]:
-    # Günde bir satır, hafif sorgu; takvimin "Tümü" görünümü kaynağın ilk gününden bugüne ister.
+    # One row per day, a light query; the calendar's "All" view asks from the source's first day to today.
     if (date_to - date_from).days > 3700:
-        raise HTTPException(400, "en fazla ~10 yıllık aralık")
+        raise HTTPException(400, _("range is at most ~10 years"))
     return catalog.jobs_between(tenant, source, date_from, date_to)
 
 
 @app.get("/api/es-days")
 def es_days(user: User, tenant: str, source: str) -> dict[str, int]:
-    """ES'te verisi olan günler ve kayıt sayıları (ES bakımı önbelleğinden; ES'e sorgu atılmaz).
-    Takvim, arşivlenmemiş günleri "ES'te veri yok" günlerinden bununla ayırır."""
+    """Days that have data in ES and their record counts (from the ES maintenance cache; ES is not queried).
+    The calendar uses this to tell days not archived apart from "no data in ES" days."""
     with catalog.connect() as conn:
         rows = conn.execute("SELECT days FROM es_indices WHERE tenant_id=%s AND source_name=%s",
                             (tenant, source)).fetchall()
@@ -729,7 +741,7 @@ def es_days(user: User, tenant: str, source: str) -> dict[str, int]:
 def job_detail(job_id: int, user: User) -> dict:
     job = catalog.get_job_by_id(job_id)
     if not job:
-        raise HTTPException(404, "iş bulunamadı")
+        raise HTTPException(404, _("job not found"))
     files = catalog.job_files(job_id)
     manifest = None
     manifest_error = None
@@ -737,19 +749,19 @@ def job_detail(job_id: int, user: User) -> dict:
         try:
             t = _tenant(job["tenant_id"])
             manifest = storage.read_json(storage.open_fs(t.storage), job["manifest_path"])
-            manifest.pop("files", None)  # dosyalar zaten katalogda
-        except Exception as exc:  # depolama erişilemezse sayfa yine açılsın
+            manifest.pop("files", None)  # the files are already in the catalog
+        except Exception as exc:  # if storage is unreachable, the page still opens
             manifest_error = str(exc)
     return {"job": job, "files": files, "manifest": manifest, "manifest_error": manifest_error}
 
 
-# --- arama -------------------------------------------------------------------
+# --- search -------------------------------------------------------------------
 
 class SearchBody(BaseModel):
     tenant: str
     source: str | None = None
-    date_from: dt.date | None = None  # boş: arşivin ilk günü
-    date_to: dt.date | None = None    # boş: arşivin son günü
+    date_from: dt.date | None = None  # empty: first day of the archive
+    date_to: dt.date | None = None    # empty: last day of the archive
     ip: str | None = None
     ip_prefix: str | None = None
     user: str | None = None
@@ -761,11 +773,11 @@ class SearchBody(BaseModel):
     status_min: int | None = None
     status_max: int | None = None
     text: str | None = Field(default=None, max_length=500)
-    substring: bool = False  # metni kelime içinde de ara (indeks kullanılmaz)
+    substring: bool = False  # also match the text inside words (the index is not used)
     ts_from: dt.datetime | None = None
     ts_to: dt.datetime | None = None
     limit: int = Field(default=500, ge=1, le=MAX_LIMIT)
-    # İstemcinin verdiği kimlik: ilerleme (/api/search/progress) ve iptal (/api/search/cancel) için
+    # ID given by the client: for progress (/api/search/progress) and cancel (/api/search/cancel)
     search_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9-]+$")
 
     def to_filter(self, limit: int) -> SearchFilter:
@@ -774,24 +786,25 @@ class SearchBody(BaseModel):
         if values["date_from"] is None or values["date_to"] is None:
             bounds = catalog.archive_bounds(self.tenant, self.source or None)
             if not bounds["first_day"]:
-                raise HTTPException(404, "bu proje / kaynak için henüz arşivlenmiş gün yok")
+                raise HTTPException(404, _("no archived days yet for this project / source"))
             values["date_from"] = values["date_from"] or bounds["first_day"]
             values["date_to"] = values["date_to"] or bounds["last_day"]
         dfrom, dto = values["date_from"], values["date_to"]
         if dto < dfrom:
-            raise HTTPException(400, "bitiş günü başlangıçtan önce olamaz")
+            raise HTTPException(400, _("the end day cannot be before the start day"))
         span = (dto - dfrom).days + 1
         if values["text"] and span > MAX_TEXT_DAYS and not self._indexed_enough(dfrom, dto, values["substring"]):
-            raise HTTPException(400, f"serbest metin en fazla {MAX_TEXT_DAYS} günde aranabilir ({span} gün seçildi); "
-                                     "önce IP / RequestId / URL gibi bir filtreyle daraltın ya da aralığı kısaltın")
+            raise HTTPException(400, _("free text can be searched over at most {max_days} days ({span} days selected); "
+                                       "narrow it down with a filter such as IP / RequestId / URL first, "
+                                       "or shorten the range", max_days=MAX_TEXT_DAYS, span=span))
         filters = {k: v for k, v in values.items() if k not in ("date_from", "date_to", "text", "substring")}
         if span > MAX_UNFILTERED_DAYS and not values["text"] and all(v is None for v in filters.values()):
-            raise HTTPException(400, f"{MAX_UNFILTERED_DAYS} günden uzun aralıkta en az bir filtre girin "
-                                     "(IP, RequestId, URL, seviye...)")
+            raise HTTPException(400, _("for ranges longer than {max_days} days, enter at least one filter "
+                                       "(IP, RequestId, URL, level...)", max_days=MAX_UNFILTERED_DAYS))
         return SearchFilter(**values, columns=SEARCH_COLUMNS, limit=limit)
 
     def _indexed_enough(self, dfrom: dt.date, dto: dt.date, substring: bool) -> bool:
-        """Kelime araması uzun aralıkta da serbest: indekssiz (baştan sona okunacak) gün sınırı aşmıyorsa."""
+        """Word search is allowed on long ranges too, as long as the unindexed days (read from start to end) stay within the limit."""
         if substring:
             return False
         from .. import searchindex
@@ -811,7 +824,7 @@ def _run(body: SearchBody, user: dict, limit: int):
         try:
             t.source(body.source)
         except KeyError:
-            raise HTTPException(404, f"kaynak bulunamadı: {body.source}") from None
+            raise HTTPException(404, _("source not found: {source}", source=body.source)) from None
     flt = body.to_filter(limit)
     try:
         stats: dict = {}
@@ -822,14 +835,14 @@ def _run(body: SearchBody, user: dict, limit: int):
     except SearchBusy as exc:
         raise HTTPException(429, str(exc)) from None
     except Exception as exc:
-        log.exception("arama başarısız")
-        raise HTTPException(500, f"arama başarısız: {exc}") from None
+        log.exception("search failed")
+        raise HTTPException(500, _("search failed: {error}", error=exc)) from None
 
 
 @app.post("/api/search")
 def search(body: SearchBody, user: User) -> dict:
     start = time.monotonic()
-    # Bir fazla satır isteyip sonucun kesilip kesilmediğini anlarız.
+    # Ask for one extra row to tell whether the result was truncated.
     flt, table, cancelled = _run(body, user, body.limit + 1)
     rows = table.to_pylist() if table is not None else []
     truncated = len(rows) > body.limit
@@ -873,7 +886,7 @@ def search_export(body: SearchBody, user: User) -> StreamingResponse:
     def gen():
         buf = io.StringIO()
         w = csv.writer(buf)
-        buf.write("﻿")  # Excel'in UTF-8'i tanıması için
+        buf.write("﻿")  # so that Excel recognizes UTF-8
         w.writerow(SEARCH_COLUMNS)
         for i, r in enumerate(rows):
             w.writerow([_jsonable(r[c]) for c in SEARCH_COLUMNS])
@@ -891,7 +904,7 @@ def search_export(body: SearchBody, user: User) -> StreamingResponse:
 @app.get("/api/record")
 def record(user: User, tenant: str, source: str, date: dt.date, es_id: str,
            es_index: str | None = None) -> dict:
-    """Tek kaydın tamamı (raw dahil). Bu erişim de arama kaydına yazılır."""
+    """A single record in full (including raw). This access is also written to the search log."""
     t = _tenant(tenant)
     sql = "SELECT * EXCLUDE (source) FROM logs WHERE date = ? AND es_id = ?"
     params: list = [date, es_id]
@@ -902,7 +915,7 @@ def record(user: User, tenant: str, source: str, date: dt.date, es_id: str,
     table = run_query(t, sql, params, source_name=source, actor_name=user["username"], days=[date])
     rows = table.to_pylist() if table is not None else []
     if not rows:
-        raise HTTPException(404, "kayıt bulunamadı")
+        raise HTTPException(404, _("record not found"))
     row = {k: _jsonable(v) for k, v in rows[0].items()}
     raw = row.pop("raw", None)
     try:
@@ -912,7 +925,7 @@ def record(user: User, tenant: str, source: str, date: dt.date, es_id: str,
     return row
 
 
-# --- işler -------------------------------------------------------------------
+# --- jobs -------------------------------------------------------------------
 
 class TaskBody(BaseModel):
     kind: Literal["export", "recompact", "verify", "lock", "restore", "index"]
@@ -923,18 +936,18 @@ class TaskBody(BaseModel):
     force: bool = False
     deep: bool = False
     zstd_level: int | None = Field(default=None, ge=1, le=22)
-    workers: int | None = Field(default=None, ge=1, le=16)  # None: kaynağın recompact_workers ayarı
-    then_recompact: bool = True  # aktarımdan sonra yeniden sıkıştır (+ WORM açıksa kilitle)
-    on_error: Literal["continue", "pause"] = "continue"  # hata: kaydet ve devam et | işi duraklat
-    retries: int = Field(default=2, ge=0, le=5)          # her gün için otomatik yeniden deneme
-    target: str | None = None  # geri yazma: None = kaynağın kendi ES'i, yoksa kaynağın restore_targets'ından biri
+    workers: int | None = Field(default=None, ge=1, le=16)  # None: the source's recompact_workers setting
+    then_recompact: bool = True  # recompact after export (+ lock if WORM is on)
+    on_error: Literal["continue", "pause"] = "continue"  # on error: record and continue | pause the job
+    retries: int = Field(default=2, ge=0, le=5)          # automatic retries per day
+    target: str | None = None  # restore: None = the source's own ES, otherwise one of the source's restore_targets
     index_prefix: str = Field(default="", max_length=60, pattern=r"^([a-z0-9][a-z0-9._-]*)?$")
 
 
 @app.get("/api/tasks")
 def task_list(user: User, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
               group: Literal["all", "active", "failed", "done"] = "all") -> dict:
-    """Sayfalı iş listesi; counts her süzgeçteki toplamı verir."""
+    """Paged job list; counts gives the total for each filter."""
     counts = tasks.count_tasks()
     return {"items": tasks.list_tasks(limit, offset, None if group == "all" else group),
             "total": counts[group], "counts": counts}
@@ -942,7 +955,7 @@ def task_list(user: User, limit: int = Query(50, ge=1, le=500), offset: int = Qu
 
 @app.get("/api/queue")
 def queue_state(user: User) -> dict:
-    """Tümünü duraklat durumu ve worker'ların canlılığı."""
+    """Pause-all state and worker liveness."""
     return {"global_pause": tasks.global_pause_state(), "workers": tasks.list_workers()}
 
 
@@ -961,14 +974,14 @@ def queue_pause(body: PauseBody, user: Admin) -> dict:
 def task_detail(task_id: int, user: User) -> dict:
     task = tasks.get_task(task_id)
     if not task:
-        raise HTTPException(404, "iş bulunamadı")
+        raise HTTPException(404, _("job not found"))
     return task
 
 
 @app.post("/api/tasks")
 def task_create(body: TaskBody, user: Admin) -> dict:
     if body.kind == "export" and body.date_to >= dt.datetime.now(dt.timezone.utc).date():
-        raise HTTPException(400, "yalnızca tamamlanmış (dünden eski, UTC) günler aktarılabilir")
+        raise HTTPException(400, _("only completed days (before today, UTC) can be exported"))
     options: dict[str, Any] = {"force": body.force}
     if body.kind == "verify":
         options = {"deep": body.deep}
@@ -982,10 +995,10 @@ def task_create(body: TaskBody, user: Admin) -> dict:
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from None
         if body.target and body.target not in {t.name for t in src.restore_targets}:
-            raise HTTPException(400, f"geri yazma hedefi yok: {body.target}")
+            raise HTTPException(400, _("no such restore target: {target}", target=body.target))
         options = {"target": body.target or None, "index_prefix": body.index_prefix}
     elif body.kind == "recompact":
-        options.update(zstd_level=body.zstd_level, workers=body.workers)  # None: kaynağın recompact_level'ı
+        options.update(zstd_level=body.zstd_level, workers=body.workers)  # None: the source's recompact_level
     else:
         options.update(zstd_level=body.zstd_level or 9, workers=body.workers,
                        then=["recompact"] if body.then_recompact else [])
@@ -1038,7 +1051,7 @@ def task_control(task_id: int, action: Literal["pause", "resume", "abort", "canc
     return {"status": status}
 
 
-# --- kayıtlar (denetim) ------------------------------------------------------
+# --- logs (audit) ------------------------------------------------------
 
 @app.get("/api/audit/searches")
 def audit_searches(user: Admin, actor: str | None = None, tenant: str | None = None,
@@ -1056,7 +1069,7 @@ def audit_activity(user: Admin, actor: str | None = None,
     return {"items": items, "total": total}
 
 
-# --- kullanıcılar ------------------------------------------------------------
+# --- users ------------------------------------------------------------
 
 class NewUser(BaseModel):
     username: str
@@ -1089,11 +1102,11 @@ def user_create(body: NewUser, user: Admin) -> dict:
 def user_update(username: str, body: UserPatch, user: Admin) -> dict:
     demotes = body.role == "viewer" or body.active is False
     if username == user["username"] and demotes:
-        raise HTTPException(400, "kendi yönetici yetkinizi kaldıramaz / hesabınızı kapatamazsınız")
+        raise HTTPException(400, _("you cannot remove your own admin rights / deactivate your own account"))
     if demotes and accounts.count_admins() <= 1:
         target = [u for u in accounts.list_users() if u["username"] == username]
         if target and target[0]["role"] == "admin":
-            raise HTTPException(400, "son yönetici kaldırılamaz")
+            raise HTTPException(400, _("the last admin cannot be removed"))
     try:
         accounts.update_user(username, password=body.password, role=body.role, active=body.active)
     except KeyError as exc:
@@ -1107,7 +1120,7 @@ def user_update(username: str, body: UserPatch, user: Admin) -> dict:
     return {"ok": True}
 
 
-# --- React arayüzü -------------------------------------------------------------
+# --- React UI -------------------------------------------------------------
 
 if (STATIC_DIR / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
@@ -1119,7 +1132,7 @@ def spa(path: str):
         raise HTTPException(404)
     index = STATIC_DIR / "index.html"
     if not index.exists():
-        return Response("Arayüz derlenmemiş: web/ klasöründe `npm run build` çalıştırın.",
+        return Response(_("UI not built: run `npm run build` in the web/ folder."),
                         media_type="text/plain; charset=utf-8", status_code=503)
     target = (STATIC_DIR / path).resolve()
     if path and target.is_file() and STATIC_DIR.resolve() in target.parents:

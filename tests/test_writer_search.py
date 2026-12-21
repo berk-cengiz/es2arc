@@ -176,7 +176,7 @@ def test_run_search_cancel_returns_partial(tmp_path, monkeypatch):
     table, cancelled = search.run_search(tenant, flt, actor_name="test", search_id="abc")
     assert cancelled and table.num_rows == 40                 # yalnız ilk parça (4 gün)
     assert search.progress("abc") is None
-    assert "iptal" in audits[0][2]
+    assert "cancelled" in audits[0][2]
 
 
 def test_query_words_and_lookups():

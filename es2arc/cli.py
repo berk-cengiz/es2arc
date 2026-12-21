@@ -1,4 +1,4 @@
-"""es2arc komut satırı."""
+"""es2arc command line."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ import pyarrow.csv as pacsv
 
 from . import catalog
 from .config import load_tenants_file
+from .i18n import _
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
-    """Basit .env okuyucu; ortamda zaten tanımlı değişkenleri ezmez."""
+    """Simple .env reader; does not override variables already set in the environment."""
     if not path.exists():
         return
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -52,7 +53,7 @@ def _human(n: int | None) -> str:
 
 def _print_table(rows: list[dict], columns: list[str] | None = None) -> None:
     if not rows:
-        click.echo("(kayıt yok)")
+        click.echo(_("(no records)"))
         return
     columns = columns or list(rows[0].keys())
     cells = [["" if r.get(c) is None else str(r.get(c)) for c in columns] for r in rows]
@@ -65,11 +66,11 @@ def _print_table(rows: list[dict], columns: list[str] | None = None) -> None:
 
 def _emit(table: pa.Table | None, fmt: str, out: str | None) -> None:
     if table is None or table.num_rows == 0:
-        click.echo("(sonuç yok)", err=True)
+        click.echo(_("(no results)"), err=True)
         return
     if fmt == "table" and not out:
         _print_table(table.to_pylist(), table.column_names)
-        click.echo(f"\n{table.num_rows} satır", err=True)
+        click.echo("\n" + _("{n} rows", n=table.num_rows), err=True)
         return
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -85,13 +86,13 @@ def _emit(table: pa.Table | None, fmt: str, out: str | None) -> None:
         else:
             click.echo(text, nl=False)
     if out:
-        click.echo(f"{table.num_rows} satır yazıldı: {out}", err=True)
+        click.echo(_("{n} rows written: {path}", n=table.num_rows, path=out), err=True)
 
 
 @click.group()
-@click.option("-v", "--verbose", is_flag=True, help="Ayrıntılı log")
+@click.option("-v", "--verbose", is_flag=True, help="Verbose logging")
 def main(verbose: bool) -> None:
-    """Elasticsearch loglarını Parquet+ZSTD olarak arşivler ve aranabilir kılar."""
+    """Archives Elasticsearch logs as Parquet+ZSTD and makes them searchable."""
     _load_dotenv()
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -101,31 +102,31 @@ def main(verbose: bool) -> None:
 
 @main.group()
 def db() -> None:
-    """Katalog veritabanı işlemleri."""
+    """Catalog database operations."""
 
 
 @db.command("init")
 def db_init() -> None:
-    """Katalog tablolarını oluşturur (tekrar çalıştırmak güvenlidir)."""
+    """Creates the catalog tables (safe to run again)."""
     catalog.init_schema()
-    click.echo("katalog şeması hazır")
+    click.echo(_("Catalog schema ready"))
 
 
 # --- tenant ---------------------------------------------------------------
 
 @main.group()
 def tenant() -> None:
-    """Tenant (proje) tanımları."""
+    """Tenant (project) definitions."""
 
 
 @tenant.command("apply")
 @click.option("-f", "--file", "path", required=True, type=click.Path(exists=True, dir_okay=False))
 def tenant_apply(path: str) -> None:
-    """YAML dosyasındaki tenant ve kaynakları kataloğa yazar."""
+    """Writes the tenants and sources in a YAML file to the catalog."""
     tenants = load_tenants_file(path)
     for t in tenants:
         catalog.upsert_tenant(t)
-        click.echo(f"{t.id}: {len(t.sources)} kaynak yazıldı")
+        click.echo(_("{tenant}: {n} sources written", tenant=t.id, n=len(t.sources)))
 
 
 @tenant.command("list")
@@ -145,19 +146,19 @@ def tenant_show(tenant_id: str) -> None:
 @main.command()
 @click.option("-t", "--tenant", "tenant_id", required=True)
 @click.option("-s", "--source", "source_name", required=True)
-@click.option("--day", type=_date, help="Tek gün (YYYY-MM-DD, UTC)")
-@click.option("--from", "date_from", type=_date, help="Başlangıç günü")
-@click.option("--to", "date_to", type=_date, help="Bitiş günü (dahil)")
-@click.option("--force", is_flag=True, help="Doğrulanmış günleri de yeniden yaz")
+@click.option("--day", type=_date, help="Single day (YYYY-MM-DD, UTC)")
+@click.option("--from", "date_from", type=_date, help="Start day")
+@click.option("--to", "date_to", type=_date, help="End day (inclusive)")
+@click.option("--force", is_flag=True, help="Rewrite verified days too")
 @click.option("--zstd-level", default=9, show_default=True, type=click.IntRange(1, 22))
 def export(tenant_id, source_name, day, date_from, date_to, force, zstd_level) -> None:
-    """ES'ten günlük veriyi arşive aktarır, manifest yazar ve doğrular."""
+    """Exports daily data from ES to the archive, writes the manifest and verifies it."""
     from .exporter import export_day
 
     if day:
         date_from = date_to = day
     if not (date_from and date_to):
-        raise click.UsageError("--day ya da --from/--to verin")
+        raise click.UsageError(_("Give --day or --from/--to"))
     t = catalog.get_tenant(tenant_id)
     src = t.source(source_name)
 
@@ -171,15 +172,16 @@ def export(tenant_id, source_name, day, date_from, date_to, force, zstd_level) -
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         if r.skipped:
-            click.echo(f"{d}: atlandı ({r.error})" if r.error
-                       else f"{d}: atlandı (zaten {r.status}, --force ile yeniden yazılır)")
+            click.echo(_("{day}: skipped ({reason})", day=d, reason=r.error) if r.error
+                       else _("{day}: skipped (already {status}, rewrite with --force)", day=d, status=r.status))
             continue
         click.echo("\r", nl=False, err=True)
         if r.status == "failed":
             failed += 1
-            click.secho(f"{d}: HATA - {r.error}", fg="red")
+            click.secho(_("{day}: ERROR - {error}", day=d, error=r.error), fg="red")
         else:
-            click.echo(f"{d}: {r.status}  {r.es_count:,} kayıt  {r.files} dosya  {_human(r.bytes)}")
+            click.echo(_("{day}: {status}  {records:,} records  {files} files  {size}",
+                         day=d, status=r.status, records=r.es_count, files=r.files, size=_human(r.bytes)))
     if failed:
         sys.exit(1)
 
@@ -191,39 +193,41 @@ def export(tenant_id, source_name, day, date_from, date_to, force, zstd_level) -
 @click.option("--from", "date_from", type=_date)
 @click.option("--to", "date_to", type=_date)
 @click.option("--zstd-level", default=None, type=click.IntRange(1, 22),
-              help="Varsayılan: kaynağın recompact_level ayarı (19)")
+              help="Default: the source's recompact_level setting (19)")
 @click.option("--workers", default=2, show_default=True, type=click.IntRange(1, 64),
-              help="Aynı anda yeniden yazılan dosya sayısı (her biri ~1-2 GB bellek)")
-@click.option("--force", is_flag=True, help="Ayarlar aynı olsa da yeniden yaz")
+              help="Number of files rewritten at once (~1-2 GB memory each)")
+@click.option("--force", is_flag=True, help="Rewrite even if the settings are the same")
 def recompact(tenant_id, source_name, day, date_from, date_to, zstd_level, workers, force) -> None:
-    """Doğrulanmış günleri ES'e dokunmadan yüksek sıkıştırma, güncel blob politikası ve sıralamayla yeniden yazar."""
+    """Rewrites verified days with high compression, the current blob policy and sorting, without touching ES."""
     from .recompact import recompact_day
 
     if day:
         date_from = date_to = day
     if not (date_from and date_to):
-        raise click.UsageError("--day ya da --from/--to verin")
+        raise click.UsageError(_("Give --day or --from/--to"))
     t = catalog.get_tenant(tenant_id)
     src = t.source(source_name)
     failed = 0
     for d in _days(date_from, date_to):
         def progress(done: int, total: int) -> None:
-            click.echo(f"\r  {d}: {done}/{total} dosya", nl=False, err=True)
+            click.echo("\r  " + _("{day}: {done}/{total} files", day=d, done=done, total=total), nl=False, err=True)
 
         r = recompact_day(t, src, d, zstd_level=zstd_level, workers=workers, force=force,
                           progress=progress)
         click.echo("\r", nl=False, err=True)
         if r.status == "failed":
             failed += 1
-            click.secho(f"{d}: HATA - {r.error}", fg="red")
+            click.secho(_("{day}: ERROR - {error}", day=d, error=r.error), fg="red")
         elif r.status == "skipped":
-            click.echo(f"{d}: atlandı ({r.error or 'zaten bu ayarlarla yazılmış ya da boş'})"
-                       + (f", kilit {r.locked_until:%Y-%m-%d}" if r.locked_until else ""))
+            click.echo(_("{day}: skipped ({reason})", day=d,
+                         reason=r.error or _("already written with these settings, or empty"))
+                       + (_(", lock {until:%Y-%m-%d}", until=r.locked_until) if r.locked_until else ""))
         else:
             ratio = r.bytes_before / r.bytes_after if r.bytes_after else 0
-            click.echo(f"{d}: tamam  {_human(r.bytes_before)} -> {_human(r.bytes_after)} "
-                       f"({ratio:.1f}x)  {r.files} dosya  {r.blobs_noted:,} belge nota çevrildi"
-                       + (f"  kilit {r.locked_until:%Y-%m-%d}" if r.locked_until else ""))
+            click.echo(_("{day}: ok  {before} -> {after} ({ratio:.1f}x)  {files} files  {noted:,} documents turned into notes",
+                         day=d, before=_human(r.bytes_before), after=_human(r.bytes_after), ratio=ratio,
+                         files=r.files, noted=r.blobs_noted)
+                       + (_("  lock {until:%Y-%m-%d}", until=r.locked_until) if r.locked_until else ""))
     if failed:
         sys.exit(1)
 
@@ -235,16 +239,16 @@ def recompact(tenant_id, source_name, day, date_from, date_to, zstd_level, worke
 @click.option("--from", "date_from", type=_date)
 @click.option("--to", "date_to", type=_date)
 def lock(tenant_id, source_name, day, date_from, date_to) -> None:
-    """Doğrulanmış günleri WORM ile kilitler (tenant retention.lock + archive_years).
+    """Locks verified days with WORM (tenant retention.lock + archive_years).
 
-    recompact WORM açıksa bunu kendisi yapar; bu komut recompact edilmeyen günler içindir.
+    recompact does this itself when WORM is on; this command is for days that are not recompacted.
     """
     from .lock import lock_day
 
     if day:
         date_from = date_to = day
     if not (date_from and date_to):
-        raise click.UsageError("--day ya da --from/--to verin")
+        raise click.UsageError(_("Give --day or --from/--to"))
     t = catalog.get_tenant(tenant_id)
     src = t.source(source_name)
     failed = 0
@@ -252,11 +256,13 @@ def lock(tenant_id, source_name, day, date_from, date_to) -> None:
         r = lock_day(t, src, d)
         if r.status == "failed":
             failed += 1
-            click.secho(f"{d}: HATA - {r.error}", fg="red")
+            click.secho(_("{day}: ERROR - {error}", day=d, error=r.error), fg="red")
         elif r.status == "skipped":
-            click.echo(f"{d}: atlandı" + (f" ({r.error})" if r.error else f" (zaten kilitli: {r.until:%Y-%m-%d})" if r.until else ""))
+            click.echo(_("{day}: skipped ({reason})", day=d, reason=r.error) if r.error
+                       else _("{day}: skipped (already locked: {until:%Y-%m-%d})", day=d, until=r.until) if r.until
+                       else _("{day}: skipped", day=d))
         else:
-            click.echo(f"{d}: kilitlendi ({t.retention.lock}, {r.until:%Y-%m-%d} tarihine kadar)")
+            click.echo(_("{day}: locked ({mode}, until {until:%Y-%m-%d})", day=d, mode=t.retention.lock, until=r.until))
     if failed:
         sys.exit(1)
 
@@ -267,15 +273,15 @@ def lock(tenant_id, source_name, day, date_from, date_to) -> None:
 @click.option("--day", type=_date)
 @click.option("--from", "date_from", type=_date)
 @click.option("--to", "date_to", type=_date)
-@click.option("--deep", is_flag=True, help="Dosyaları indirip SHA-256 kontrolü de yap")
+@click.option("--deep", is_flag=True, help="Also download the files and check SHA-256")
 def verify(tenant_id, source_name, day, date_from, date_to, deep) -> None:
-    """Arşivlenmiş günleri manifest'e göre doğrular."""
+    """Verifies archived days against their manifests."""
     from .verify import verify_day
 
     if day:
         date_from = date_to = day
     if not (date_from and date_to):
-        raise click.UsageError("--day ya da --from/--to verin")
+        raise click.UsageError(_("Give --day or --from/--to"))
     t = catalog.get_tenant(tenant_id)
     src = t.source(source_name)
     bad = 0
@@ -284,13 +290,13 @@ def verify(tenant_id, source_name, day, date_from, date_to, deep) -> None:
         job = catalog.get_job(t.id, src.name, d)
         if problems:
             bad += 1
-            click.secho(f"{d}: SORUNLU", fg="red")
+            click.secho(_("{day}: PROBLEMS", day=d), fg="red")
             for p in problems:
                 click.echo(f"   - {p}")
             if job:
                 catalog.set_job_status(job["id"], "failed", error="; ".join(problems))
         else:
-            click.echo(f"{d}: tamam" + (" (SHA-256 dahil)" if deep else ""))
+            click.echo(_("{day}: ok (SHA-256 included)", day=d) if deep else _("{day}: ok", day=d))
     if bad:
         sys.exit(1)
 
@@ -300,7 +306,7 @@ def verify(tenant_id, source_name, day, date_from, date_to, deep) -> None:
 @click.option("-s", "--source", "source_name")
 @click.option("-n", "--limit", default=50, show_default=True)
 def jobs(tenant_id, source_name, limit) -> None:
-    """Export işlerinin durumunu listeler."""
+    """Lists the status of export jobs."""
     rows = catalog.list_jobs(tenant_id, source_name, limit)
     for r in rows:
         r["bytes_written"] = _human(r["bytes_written"])
@@ -314,22 +320,22 @@ def jobs(tenant_id, source_name, limit) -> None:
 @main.command()
 @click.option("-t", "--tenant", "tenant_id", required=True)
 @click.option("-s", "--source", "source_name")
-@click.option("--from", "date_from", type=_date, required=True, help="Başlangıç günü (dahil)")
-@click.option("--to", "date_to", type=_date, required=True, help="Bitiş günü (dahil)")
-@click.option("--ip", help="Kaynak IP (tam eşleşme)")
-@click.option("--ip-prefix", help="IP öneki, ör. 10.20.")
-@click.option("--user", help="Kullanıcı")
-@click.option("--action", help="İşlem / olay")
-@click.option("--app", help="Uygulama")
-@click.option("--text", help="message ve raw içinde metin arama (yavaş)")
-@click.option("--where", help="Ek SQL koşulu, ör. \"status >= 500\"")
-@click.option("--columns", help="Virgülle ayrılmış kolonlar")
+@click.option("--from", "date_from", type=_date, required=True, help="Start day (inclusive)")
+@click.option("--to", "date_to", type=_date, required=True, help="End day (inclusive)")
+@click.option("--ip", help="Source IP (exact match)")
+@click.option("--ip-prefix", help="IP prefix, e.g. 10.20.")
+@click.option("--user", help="User")
+@click.option("--action", help="Action / event")
+@click.option("--app", help="Application")
+@click.option("--text", help="Text search in message and raw (slow)")
+@click.option("--where", help="Extra SQL condition, e.g. \"status >= 500\"")
+@click.option("--columns", help="Comma-separated columns")
 @click.option("-n", "--limit", default=200, show_default=True)
 @click.option("--format", "fmt", type=click.Choice(["table", "csv", "jsonl"]), default="table")
-@click.option("-o", "--out", help="Sonucu dosyaya yaz")
+@click.option("-o", "--out", help="Write the result to a file")
 def search(tenant_id, source_name, date_from, date_to, ip, ip_prefix, user, action, app,
            text, where, columns, limit, fmt, out) -> None:
-    """Arşivde filtreyle arama yapar. Her arama kataloğa kaydedilir."""
+    """Searches the archive with filters. Every search is recorded in the catalog."""
     from .search import SearchFilter, run_query
 
     f = SearchFilter(date_from=date_from, date_to=date_to, ip=ip,
@@ -349,9 +355,9 @@ def search(tenant_id, source_name, date_from, date_to, ip, ip_prefix, user, acti
 @click.option("-o", "--out")
 @click.argument("query")
 def sql(tenant_id, source_name, fmt, out, query) -> None:
-    """Arşivde serbest SQL çalıştırır. Tablo adı: logs.
+    """Runs free-form SQL on the archive. Table name: logs.
 
-    Örnek: es2arc sql -t proja "SELECT src_ip, count(*) FROM logs
+    Example: es2arc sql -t proja "SELECT src_ip, count(*) FROM logs
     WHERE date = DATE '2026-07-01' GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
     """
     from .search import run_query
@@ -360,16 +366,16 @@ def sql(tenant_id, source_name, fmt, out, query) -> None:
     _emit(run_query(t, query, source_name=source_name), fmt, out)
 
 
-# --- web arayüzü, worker, kullanıcılar ------------------------------------
+# --- web UI, worker, users ------------------------------------------------
 
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8080, show_default=True, type=int)
 def web(host, port) -> None:
-    """Web arayüzünü başlatır (işleri çalıştırmak için ayrıca `es2arc worker` gerekir)."""
+    """Starts the web UI (running jobs also needs `es2arc worker`)."""
     import uvicorn
 
-    # Yeni sürümün tablo/sütun eklemeleri açılışta uygulanır (elle `es2arc init` gerekmez)
+    # Table/column additions of a new version are applied at startup (no manual `es2arc init` needed)
     catalog.wait_ready()
     catalog.init_schema()
     from .resources import start_sampler
@@ -378,26 +384,26 @@ def web(host, port) -> None:
 
 
 @main.command()
-@click.option("--poll", default=3.0, show_default=True, help="Kuyruğu yoklama aralığı (sn)")
-@click.option("--once", is_flag=True, help="Kuyruk boşalınca çık")
+@click.option("--poll", default=3.0, show_default=True, help="Queue polling interval (s)")
+@click.option("--once", is_flag=True, help="Exit when the queue is empty")
 @click.option("--kinds", default="export,recompact,verify,lock", show_default=True,
-              help="Bu worker'ın alacağı iş türleri (virgülle)")
+              help="Job kinds this worker takes (comma-separated)")
 def worker(poll, once, kinds) -> None:
-    """Kuyruktaki export / recompact / verify / lock işlerini çalıştırır."""
+    """Runs queued export / recompact / verify / lock jobs."""
     from .tasks import KINDS, run_worker
 
     selected = tuple(k.strip() for k in kinds.split(",") if k.strip())
     bad = [k for k in selected if k not in KINDS]
     if bad or not selected:
-        raise click.UsageError(f"geçersiz iş türü: {bad} (izinli: {', '.join(KINDS)})")
+        raise click.UsageError(_("Invalid job kind: {kinds} (allowed: {allowed})", kinds=bad, allowed=", ".join(KINDS)))
     run_worker(poll_seconds=poll, once=once, kinds=selected)
 
 
 @main.command()
-@click.option("--interval", default=5.0, show_default=True, help="Tur aralığı (sn)")
-@click.option("--once", is_flag=True, help="Tek tur çalış ve çık")
+@click.option("--interval", default=5.0, show_default=True, help="Round interval (s)")
+@click.option("--once", is_flag=True, help="Run one round and exit")
 def scheduler(interval, once) -> None:
-    """Kaynakların gece penceresinde arşivlenmemiş günleri kuyruğa ekler (schedule.enabled)."""
+    """Queues unarchived days in the sources' night window (schedule.enabled)."""
     from .scheduler import run_scheduler
 
     run_scheduler(interval_seconds=interval, once=once)
@@ -405,38 +411,38 @@ def scheduler(interval, once) -> None:
 
 @main.group()
 def user() -> None:
-    """Web arayüzü kullanıcıları."""
+    """Web UI users."""
 
 
 @user.command("add")
 @click.argument("username")
 @click.option("--role", type=click.Choice(["viewer", "admin"]), default="viewer", show_default=True)
 def user_add(username, role) -> None:
-    """Kullanıcı ekler; şifre gizli olarak sorulur."""
+    """Adds a user; the password is prompted for without echo."""
     from . import accounts
 
-    password = click.prompt("Şifre", hide_input=True, confirmation_prompt="Şifre (tekrar)")
+    password = click.prompt("Password", hide_input=True, confirmation_prompt="Password (again)")
     try:
         accounts.create_user(username, password, role)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     catalog.log_activity("cli", "user_create", {"username": username, "role": role})
-    click.echo(f"{username} eklendi ({role})")
+    click.echo(_("{username} added ({role})", username=username, role=role))
 
 
 @user.command("passwd")
 @click.argument("username")
 def user_passwd(username) -> None:
-    """Kullanıcının şifresini değiştirir (açık oturumları kapatır)."""
+    """Changes a user's password (closes their open sessions)."""
     from . import accounts
 
-    password = click.prompt("Yeni şifre", hide_input=True, confirmation_prompt="Yeni şifre (tekrar)")
+    password = click.prompt("New password", hide_input=True, confirmation_prompt="New password (again)")
     try:
         accounts.update_user(username, password=password)
     except (KeyError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     catalog.log_activity("cli", "user_update", {"username": username, "password": "değiştirildi"})
-    click.echo("şifre değiştirildi")
+    click.echo(_("Password changed"))
 
 
 @user.command("list")

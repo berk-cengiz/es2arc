@@ -1,9 +1,9 @@
-"""Genel bakış: proje / ES sunucusu bazında arşivleme ilerlemesi ve saklama sonu boyut tahmini.
+"""Overview: archiving progress per project / ES server and end-of-retention size projection.
 
-Bir ES'ten (url) aynı anda tek aktarım çalıştığı için kalan süre sunucu başına hesaplanır:
-    kalan kayıt ÷ (son RATE_DAYS günde günde aktarılan kayıt − ES'e günde gelen yeni kayıt)
-Gün sayısı yerine kayıt kullanılır; kaynakların gün boyutları çok farklıdır.
-Birden çok ES'e bağlanan projede (ör. iki ayrı ES kümesi kullanan proje) her sunucu ayrı satırdır.
+Since only one export runs against an ES (url) at a time, the remaining time is computed per server:
+    remaining records ÷ (records exported per day over the last RATE_DAYS days − new records arriving in ES per day)
+Records are used instead of day counts; sources differ a lot in day size.
+In a project connected to several ES servers (e.g. a project using two separate ES clusters) each server is its own row.
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ import math
 from collections import defaultdict
 from urllib.parse import urlparse
 
-RATE_DAYS = 7     # aktarım hızının ölçüldüğü son gün sayısı
-INFLOW_DAYS = 7   # ES'e gelen günlük yeni kaydın ortalandığı gün sayısı (dünden önceki günler)
+RATE_DAYS = 7     # number of recent days over which export rate is measured
+INFLOW_DAYS = 7   # number of days over which daily new records in ES are averaged (days before yesterday)
 
 
 def server_label(url: str) -> str:
@@ -36,9 +36,9 @@ def _group_meta(tenant, url: str) -> dict:
 
 def progress_groups(today: dt.date, tenants: dict, counts: dict, done: dict, archived: dict,
                     recent_rows: dict, loads: dict, peak_caps: dict) -> list[dict]:
-    """counts: {(tenant, kaynak): {gün: ES kayıt sayısı}}, done: {(tenant, kaynak): {gün}},
-    archived: {(tenant, kaynak): arşivlenmiş kayıt}, recent_rows: {(tenant, kaynak): son RATE_DAYS
-    günde aktarılan kayıt}, loads: es_load durumu (url -> durum), peak_caps: {url: mesai sınırı}."""
+    """counts: {(tenant, source): {day: ES record count}}, done: {(tenant, source): {day}},
+    archived: {(tenant, source): archived records}, recent_rows: {(tenant, source): records exported
+    over the last RATE_DAYS days}, loads: es_load state (url -> state), peak_caps: {url: business-hours cap}."""
     yesterday = today - dt.timedelta(days=1)
     inflow_days = {yesterday - dt.timedelta(days=i) for i in range(1, INFLOW_DAYS + 1)}
     groups: dict[tuple[str, str], dict] = {}
@@ -90,12 +90,12 @@ def progress_groups(today: dt.date, tenants: dict, counts: dict, done: dict, arc
 
 
 def projection_groups(tenants: dict, groups: list[dict], current: dict) -> list[dict]:
-    """Saklama sonu boyut tahmini, progress_groups() çıktısından. current: {(tenant, kaynak): (bayt, kayıt)}.
+    """End-of-retention size projection from progress_groups() output. current: {(tenant, source): (bytes, records)}.
 
-    Kaynak başına kayıt başı arşiv boyutu (arşivden; yoksa sunucu ortalaması) ile:
-    - yakalanınca = bugünkü boyut + kalan kayıt × kayıt boyutu (ES'teki geçmiş bitince ulaşılacak)
-    - saklama sonunda = ES'e günde gelen yeni kayıt × kayıt boyutu × 365 × saklama yılı
-      (saklama süresi dolan eski günler o tarihe kadar arşivden düşmüş olur)."""
+    Using the archive size per record for each source (from the archive; else the server average):
+    - caught up = current size + remaining records × record size (reached when the ES history is done)
+    - end of retention = new records per day in ES × record size × 365 × retention years
+      (old days whose retention expired will have dropped out of the archive by then)."""
     out = []
     for g in groups:
         tenant = tenants[g["tenant_id"]]

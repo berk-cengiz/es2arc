@@ -1,21 +1,21 @@
-"""ES bakımı: arşivlenmiş ve doğrulanmış indeksleri ES'ten silmek.
+"""ES maintenance: deleting archived and verified indices from ES.
 
-Silme her zaman indeks bazındadır (disk anında boşalır, compact / force merge gerekmez); belge
-bazında silme (_delete_by_query) yapılmaz. Bir indeks şu koşulların hepsi sağlanınca silinebilir:
+Deletion is always per index (disk is freed immediately, no compact / force merge needed); no
+per-document deletion (_delete_by_query). An index can be deleted when all of these hold:
 
-  1. Aktif (hâlâ yazılan) indeks değil: son kaydı en az ACTIVE_DAYS gün önce ve bir data stream'in
-     ya da alias'ın yazılan (write) indeksi değil.
-  2. Saklama süresi dolmuş: verisi olan her günü `bugün - es_days`'ten eski.
-  3. Verisi olan her günü arşivde doğrulanmış ve arşivdeki kayıt sayısı o gün indeksteki kadar
-     ya da fazla (gün birden fazla indekse yayılabilir).
-  4. Tenant'ta WORM açıksa her günü kilitli.
-  5. Geri kurma sınavı: her günden örnek belgeler arşivden geri kurulup ES'teki özgünüyle aynı
-     çıkıyor (bkz. restore.py). Silmeden hemen önce çalışır; kalırsa indeks silinmez ve sınav
-     yeniden geçene kadar otomatik silmede atlanır.
+  1. Not an active (still written) index: its last record is at least ACTIVE_DAYS days old and it is
+     not the write index of a data stream or alias.
+  2. Retention has passed: every day with data is older than `today - es_days`.
+  3. Every day with data is verified in the archive, and the archived record count for that day is
+     at least the count in the index (a day may span several indices).
+  4. If WORM is on for the tenant, every day is locked.
+  5. Restore test: sample documents from each day are rebuilt from the archive and match the
+     originals in ES (see restore.py). Runs right before deletion; if it fails the index is not
+     deleted and is skipped by auto-delete until the test passes again.
 
-İndekslerin gün kapsamı (gün başına kayıt sayısı) ES'ten hesaplanıp kataloğa yazılır; eski aylar
-değişmediği için yalnız belge sayısı değişen indeksler yeniden hesaplanır. Silmeden hemen önce
-kapsam ES'ten yeniden okunur ve koşullar tekrar kontrol edilir.
+The day coverage of indices (records per day) is computed from ES and written to the catalog; since
+old months do not change, only indices whose document count changed are recomputed. Right before
+deletion the coverage is re-read from ES and the conditions are checked again.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from psycopg.types.json import Jsonb
 from . import catalog
 from .config import SourceConfig, TenantConfig
 from .es_source import make_client
+from .i18n import _
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ def _cat(es, source: SourceConfig) -> list[dict]:
 
 
 def _write_indices(es, source: SourceConfig) -> set[str]:
-    """Desene uyan data stream'lerin ve alias'ların yazılan indeksleri (silinmemeli)."""
+    """Write indices of data streams and aliases matching the pattern (must not be deleted)."""
     out: set[str] = set()
     try:
         res = es.indices.resolve_index(name=source.indices, expand_wildcards="open")
@@ -61,17 +62,17 @@ def _write_indices(es, source: SourceConfig) -> set[str]:
             if str(a.get("is_write_index")).lower() == "true":
                 out.add(a["index"])
     except Exception as exc:
-        log.warning("yazılan indeksler belirlenemedi: %s", exc)
+        log.warning("could not determine write indices: %s", exc)
     return out
 
 
 def _backing_indices(es, source: SourceConfig) -> set[str]:
-    """Desene uyan data stream'lerin alt indeksleri (`.ds-<ad>-<tarih>-<sıra>`). Adları desene
-    uymaz ama kaynağın verisini taşırlar; ES'e taze sorulur, hata olursa boş küme (silme reddedilir)."""
+    """Backing indices of data streams matching the pattern (`.ds-<name>-<date>-<seq>`). Their names do
+    not match the pattern but they hold the source's data; ES is asked fresh, on error an empty set (deletion is refused)."""
     try:
         res = es.indices.resolve_index(name=source.indices, expand_wildcards="open")
     except Exception as exc:
-        log.warning("data stream alt indeksleri belirlenemedi: %s", exc)
+        log.warning("could not determine data stream backing indices: %s", exc)
         return set()
     return {i for ds in res.get("data_streams", []) for i in ds.get("backing_indices", [])}
 
@@ -84,7 +85,7 @@ def _cached(tenant_id: str, source_name: str) -> dict[str, dict]:
 
 
 def refresh(tenant: TenantConfig, source: SourceConfig, *, force: bool = False) -> int:
-    """İndeks listesini ve gün kapsamını günceller; yeniden hesaplanan indeks sayısını döner."""
+    """Updates the index list and day coverage; returns the number of recomputed indices."""
     es = make_client(source)
     try:
         current = _cat(es, source)
@@ -120,11 +121,11 @@ def refresh(tenant: TenantConfig, source: SourceConfig, *, force: bool = False) 
                      min(days) if days else None, max(days) if days else None, r["index"] in writes),
                 )
         from .restore import save_index_meta
-        for r in current:  # geri yazma için eşleme kaydı; indeks silinmeden önce mutlaka olmalı
+        for r in current:  # mapping record for writing back; must exist before the index is deleted
             try:
                 save_index_meta(es, tenant, source, r["index"])
             except Exception as exc:
-                log.warning("indeks eşlemesi arşive yazılamadı (%s): %s", r["index"], exc)
+                log.warning("could not write index mapping to the archive (%s): %s", r["index"], exc)
         return recomputed
     finally:
         es.close()
@@ -205,39 +206,40 @@ def cluster_disk(source: SourceConfig) -> list[dict]:
 
 
 def delete_index(tenant: TenantConfig, source: SourceConfig, index: str, actor: str) -> dict:
-    """Koşulları ES'ten taze veriyle yeniden kontrol edip indeksi siler."""
+    """Re-checks the conditions with fresh data from ES and deletes the index."""
     if any(ch in index for ch in "*?,") or index.startswith("-"):
-        raise ValueError(f"geçersiz indeks adı: {index}")
+        raise ValueError(_("invalid index name: {index}", index=index))
     refresh(tenant, source)
     es = make_client(source)
     try:
         if not fnmatch.fnmatchcase(index, source.indices) and index not in _backing_indices(es, source):
-            raise ValueError(f"indeks bu kaynağın deseniyle eşleşmiyor: {index}")
+            raise ValueError(_("index does not match this source's pattern: {index}", index=index))
         if index in _write_indices(es, source):
-            raise ValueError(f"silinemez: {index} şu an yazılan indeks")
-        days = _index_days(es, source, index)  # silmeden hemen önce taze kapsam
-        # Zaman alanı boş belgeler hiçbir güne düşmez: arşivde yoktur, gün sayımında da görünmez.
-        # İndeksteki belge sayısı günlerin toplamını aşıyorsa indeks silinmez (veri kaybı olurdu).
+            raise ValueError(_("cannot delete: {index} is the current write index", index=index))
+        days = _index_days(es, source, index)  # fresh coverage right before deletion
+        # Documents with an empty time field fall on no day: they are not in the archive or in day counts.
+        # If the index's document count exceeds the sum over days, it is not deleted (data would be lost).
         total = int(es.count(index=index)["count"])
         if total != sum(days.values()):
-            raise ValueError(f"silinemez: indekste {total:,} belge var ama günlere düşen {sum(days.values()):,}; "
-                             f"{source.timestamp_field} alanı boş belgeler arşivlenmemiş olabilir")
+            raise ValueError(_("cannot delete: the index has {total:,} documents but only {in_days:,} fall on days; "
+                               "documents with an empty {field} field may not be archived",
+                               total=total, in_days=sum(days.values()), field=source.timestamp_field))
         cache = _cached(tenant.id, source.name)
         if index not in cache:
-            raise ValueError(f"indeks bulunamadı: {index}")
+            raise ValueError(_("index not found: {index}", index=index))
         idx = {**cache[index], "days": days}
         today = dt.datetime.now(dt.timezone.utc).date()
         first = min((dt.date.fromisoformat(d) for d in days), default=today)
         jobs = {j["day"]: j for j in catalog.jobs_between(tenant.id, source.name, first, today)}
-        ev = _evaluate(tenant, source, idx, jobs, today)  # önceki sınav sonucu yok sayılır; aşağıda tazesi
+        ev = _evaluate(tenant, source, idx, jobs, today)  # the previous test result is ignored; a fresh one runs below
         if not ev["deletable"]:
-            raise ValueError(f"silinemez: {', '.join(ev['reasons'])}")
+            raise ValueError(_("cannot delete: {reasons}", reasons=', '.join(ev['reasons'])))
         from .restore import roundtrip_index, save_index_meta
-        save_index_meta(es, tenant, source, index)  # hata verirse silinmez
+        save_index_meta(es, tenant, source, index)  # if it fails, nothing is deleted
         check = roundtrip_index(tenant, source, index, [d for d, n in days.items() if n])
         if not check["ok"]:
-            raise ValueError(f"silinemez: geri kurma sınavı kaldı ({check['mismatch']} farklı belge, "
-                             f"{check['sampled']} örnek)")
+            raise ValueError(_("cannot delete: restore test failed ({mismatch} differing documents, {sampled} sampled)",
+                               mismatch=check['mismatch'], sampled=check['sampled']))
         ev["check"] = check
         es.indices.delete(index=index, expand_wildcards="none")
     finally:
@@ -256,12 +258,12 @@ def delete_index(tenant: TenantConfig, source: SourceConfig, index: str, actor: 
                      (tenant.id, source.name, index))
     catalog.log_activity(actor, "es_index_delete", {"tenant": tenant.id, "source": source.name, "index": index,
                                                     "docs": ev["docs"], "pri_bytes": ev["pri_bytes"]})
-    log.warning("ES indeksi silindi: %s (%s doc, %s bayt) - %s", index, ev["docs"], ev["pri_bytes"], actor)
+    log.warning("ES index deleted: %s (%s docs, %s bytes) - %s", index, ev["docs"], ev["pri_bytes"], actor)
     return ev
 
 
 def set_replicas(tenant: TenantConfig, source: SourceConfig, replicas: int, actor: str) -> int:
-    """Kaynağın indekslerinin kopya sayısını ayarlar (tek düğümlü kümede 0)."""
+    """Sets the replica count of the source's indices (0 on a single-node cluster)."""
     es = make_client(source)
     try:
         es.indices.put_settings(index=source.indices, settings={"index": {"number_of_replicas": replicas}},
@@ -270,7 +272,7 @@ def set_replicas(tenant: TenantConfig, source: SourceConfig, replicas: int, acto
     finally:
         es.close()
     n = len(current)
-    # Rapor önbellekten okunur: yeni kopya sayısı yazılmazsa uyarı bir sonraki yenilemeye kadar geri gelir
+    # The report reads from the cache: if the new replica count is not written, the warning returns until the next refresh
     with catalog.connect() as conn:
         for r in current:
             conn.execute("UPDATE es_indices SET replicas=%s, health=%s WHERE tenant_id=%s AND source_name=%s AND index_name=%s",
@@ -292,8 +294,8 @@ def deletions(tenant_id: str | None = None, limit: int = 100) -> list[dict]:
 
 
 def auto_delete(now: dt.datetime | None = None) -> list[str]:
-    """Otomatik silme açık kaynaklarda, son günü en az `grace_days` önce doğrulanmış silinebilir
-    indeksleri siler (zamanlayıcıdan saatte bir çağrılır)."""
+    """For sources with auto-delete on, deletes deletable indices whose last day was verified at least
+    `grace_days` ago (called hourly by the scheduler)."""
     now = now or dt.datetime.now(dt.timezone.utc)
     deleted = []
     for t in catalog.list_tenants():
@@ -312,5 +314,5 @@ def auto_delete(now: dt.datetime | None = None) -> list[str]:
                     delete_index(tenant, source, ev["index"], "otomatik silme")
                     deleted.append(ev["index"])
             except Exception:
-                log.exception("otomatik silme başarısız: %s/%s", tenant.id, source.name)
+                log.exception("auto-delete failed: %s/%s", tenant.id, source.name)
     return deleted

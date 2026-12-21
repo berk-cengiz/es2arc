@@ -1,5 +1,7 @@
 // Backend ile konuşan ince katman. Veri değiştiren isteklerde CSRF başlığı zorunlu.
 
+import { getLang } from "./i18n";
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -12,6 +14,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     credentials: "same-origin",
     headers: {
       "X-Requested-With": "es2arc",
+      "X-ES2ARC-Lang": getLang(),
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -57,7 +60,7 @@ export async function download(path: string, body: unknown): Promise<void> {
   const res = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "X-Requested-With": "es2arc", "Content-Type": "application/json" },
+    headers: { "X-Requested-With": "es2arc", "X-ES2ARC-Lang": getLang(), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!res.ok) {

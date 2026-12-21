@@ -1,10 +1,10 @@
-"""Lokal test ES'ine iki tenant için sahte log basar.
+"""Writes fake logs for two tenants into the local test ES.
 
-- proja: ECS formatı (iç içe alanlar), data stream logs-proja-default
-  (ES 8'in hazır logs-*-* şablonu bu adı otomatik data stream yapar)
-- projb: düz, uygulamaya özel alan adları, aylık indeks applog-projb-YYYY.MM
+- proja: ECS format (nested fields), data stream logs-proja-default
+  (ES 8's built-in logs-*-* template turns this name into a data stream automatically)
+- projb: flat, application-specific field names, monthly index applog-projb-YYYY.MM
 
-Kullanım: python scripts/seed_es.py [--url http://localhost:19200] [--days 3] [--per-day 20000]
+Usage: python scripts/seed_es.py [--url http://localhost:19200] [--days 3] [--per-day 20000]
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def flat_doc(day: dt.date) -> dict:
         "statusCode": str(random.choice([200, 200, 200, 400, 500])),
         "correlationId": str(uuid.uuid4()),
         "durationMs": random.randint(1, 3000),
-        "msg": f"İşlem tamamlandı: {op} ({user})",
+        "msg": f"Operation completed: {op} ({user})",
     }
 
 
@@ -80,7 +80,7 @@ def main() -> None:
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--per-day", type=int, default=20000)
     ap.add_argument("--start-days-ago", type=int, default=100,
-                    help="İlk gün bugünden kaç gün önce (ES saklama süresinin dışında kalsın)")
+                    help="How many days before today the first day is (keep it outside the ES retention period)")
     args = ap.parse_args()
 
     random.seed(42)
@@ -97,7 +97,7 @@ def main() -> None:
             + [{"_index": b_index, "_source": flat_doc(day)} for _ in range(args.per_day // 4)]
         )
         ok, _ = helpers.bulk(es, actions, chunk_size=5000)
-        print(f"{day}: {ok} doküman ({A_STREAM}, {b_index})")
+        print(f"{day}: {ok} documents ({A_STREAM}, {b_index})")
     es.indices.refresh(index="logs-proja-*,applog-projb-*")
 
 

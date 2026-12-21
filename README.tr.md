@@ -33,7 +33,7 @@ Arama: DuckDB Parquet'i doğrudan S3'ten okur (web arayüzü, CLI, SQL)
 - **Zamanlayıcı.** Her gece dünü, sonra ES'teki eski günleri arşivler; ES başına aynı anda tek aktarım;
   hafta içi / hafta sonu pencereleri.
 - **WORM.** Tenant bazında S3 Object Lock (governance ya da compliance).
-- **Web arayüzü** (React + FastAPI, Türkçe ve İngilizce): genel bakış, CSV indirmeli arama, arşiv takvimi,
+- **Web arayüzü** (React + FastAPI) ve sunucu mesajları Türkçe ve İngilizce (`ES2ARC_LANG=tr`): genel bakış, CSV indirmeli arama, arşiv takvimi,
   işler, denetim kaydı, indeks keşifli proje/kaynak sihirbazı, ES bakımı, kullanıcılar ve roller.
 - **Geri yükleme**: arşivlenmiş günleri Elasticsearch'e geri yazma.
 - **Çok projeli**: her projenin kendi bucket'ı, saklama süreleri ve ES'leri.

@@ -1,8 +1,8 @@
-"""Süreçlerin kaynak kullanımı: bellek sızıntısı gibi yavaş sorunları görmek için uzun dönem örnekler.
+"""Resource usage of the processes: long-term samples to spot slow problems such as memory leaks.
 
-Her es2arc konteyneri (web, zamanlayıcı, worker'lar) kendi cgroup'unu 5 dakikada bir okur ve
-kataloğa yazar. cgroup konteynerin tamamını kapsar: aktarım/sıkıştırma için açılan alt süreçler de dahildir.
-Bellek eğilimi "anon" bellekten (süreçlerin kendi belleği; disk önbelleği hariç) hesaplanır.
+Each es2arc container (web, scheduler, workers) reads its own cgroup every 5 minutes and writes it
+to the catalog. The cgroup covers the whole container, including child processes started for export/compaction.
+The memory trend is computed from "anon" memory (the processes' own memory, excluding the disk cache).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROLES = ("web", "scheduler", "worker:export", "worker:recompact")
 
 
 def read_cgroup() -> tuple[int, int | None, int] | None:
-    """(bellek, anon bellek, toplam CPU mikrosaniye) ya da cgroup v2 yoksa None (ör. Windows'ta geliştirme)."""
+    """(memory, anon memory, total CPU microseconds), or None without cgroup v2 (e.g. development on Windows)."""
     try:
         mem = int((CGROUP / "memory.current").read_text())
         stat = dict(line.split() for line in (CGROUP / "memory.stat").read_text().splitlines())
@@ -36,9 +36,9 @@ def read_cgroup() -> tuple[int, int | None, int] | None:
 
 
 def start_sampler(role: str) -> None:
-    """Arka planda örneklemeye başlar; cgroup okunamıyorsa hiçbir şey yapmaz."""
+    """Starts sampling in the background; does nothing if the cgroup cannot be read."""
     if read_cgroup() is None:
-        log.info("kaynak örnekleme kapalı (cgroup v2 yok)")
+        log.info("resource sampling disabled (no cgroup v2)")
         return
     threading.Thread(target=_loop, args=(role,), daemon=True, name="resource-sampler").start()
 
@@ -54,24 +54,24 @@ def _loop(role: str) -> None:
         if sample:
             mem, anon, usec = sample
             if prev:
-                # Bir çekirdeğin yüzdesi (8 çekirdek tam dolu = %800)
+                # Percent of one core (8 fully busy cores = 800%)
                 cpu = (usec - prev[1]) / ((now - prev[0]) * 1e6) * 100
                 try:
                     with catalog.connect() as conn:
                         conn.execute("INSERT INTO resource_samples (role, host, mem_bytes, anon_bytes, cpu_pct) "
                                      "VALUES (%s, %s, %s, %s, %s)", (role, host, mem, anon, round(cpu, 2)))
-                        if n % 288 == 0:  # günde bir eski örnekleri temizle
+                        if n % 288 == 0:  # once a day, delete old samples
                             conn.execute("DELETE FROM resource_samples WHERE at < now() - make_interval(days => %s)",
                                          (KEEP_DAYS,))
                     n += 1
-                except Exception as exc:  # veritabanı geçici olarak yoksa örnek atlanır
-                    log.warning("kaynak örneği yazılamadı: %s", str(exc).splitlines()[0])
+                except Exception as exc:  # if the database is temporarily unavailable, the sample is skipped
+                    log.warning("could not write resource sample: %s", str(exc).splitlines()[0])
             prev = (now, usec)
         time.sleep(SAMPLE_SECONDS if prev else 10)
 
 
 def series(days: int) -> dict:
-    """Saatlik ortalamalar ve her rolün şu anki konteyneri için bellek eğilimi (MB/gün)."""
+    """Hourly averages and the memory trend (MB/day) for each role's current container."""
     with catalog.connect() as conn:
         points = conn.execute(
             """
@@ -83,7 +83,7 @@ def series(days: int) -> dict:
             """,
             (days,),
         ).fetchall()
-        # Konteyner yeniden oluşunca bellek sıfırlanır; eğilim yalnız son konteynerin örneklerinden hesaplanır
+        # Memory resets when a container is recreated; the trend uses only the latest container's samples
         trends = conn.execute(
             """
             WITH cur AS (SELECT DISTINCT ON (role) role, host FROM resource_samples ORDER BY role, at DESC)

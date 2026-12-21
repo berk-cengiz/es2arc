@@ -1,7 +1,7 @@
-"""Tenant / kaynak / depolama tanımları.
+"""Tenant / source / storage definitions.
 
-Gizli bilgiler modelde tutulmaz; yalnızca ortam değişkeni adları (*_env) tutulur
-ve değerler kullanım anında çözülür.
+Secrets are not kept in the model; only environment variable names (*_env) are kept
+and the values are resolved at the time of use.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from .i18n import _
 from .profiles import CORE_FIELDS
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
@@ -24,14 +25,14 @@ def resolve_env(name: str | None) -> str | None:
         return None
     value = os.environ.get(name)
     if value is None:
-        raise RuntimeError(f"Ortam değişkeni tanımlı değil: {name}")
+        raise RuntimeError(_("Environment variable is not set: {name}", name=name))
     return value
 
 
 def database_url() -> str:
     url = os.environ.get("ES2ARC_DATABASE_URL")
     if not url:
-        raise RuntimeError("ES2ARC_DATABASE_URL tanımlı değil (bkz. .env.example)")
+        raise RuntimeError(_("ES2ARC_DATABASE_URL is not set (see .env.example)"))
     return url
 
 
@@ -40,8 +41,8 @@ class AuthConfig(BaseModel):
     username: str | None = None
     password_env: str | None = None
     api_key_env: str | None = None
-    # Arayüzden girilen şifre / API anahtarı: katalogda şifreli kaydın adı (bkz. es2arc/secrets.py).
-    # Doluysa *_env yerine bu kullanılır.
+    # Password / API key entered in the UI: name of the encrypted record in the catalog (see es2arc/secrets.py).
+    # If set, it is used instead of *_env.
     password_secret: str | None = None
     api_key_secret: str | None = None
 
@@ -59,7 +60,7 @@ class AuthConfig(BaseModel):
 
 
 class RestoreTarget(BaseModel):
-    """Arşivden geri yazmada seçilebilen başka bir ES (kaynağın kendi ES'i her zaman seçilebilir)."""
+    """Another ES that can be chosen when restoring from the archive (the source's own ES can always be chosen)."""
     name: str
     url: str
     auth: AuthConfig = Field(default_factory=AuthConfig)
@@ -70,40 +71,40 @@ class RestoreTarget(BaseModel):
     @classmethod
     def _valid_name(cls, v: str) -> str:
         if not ID_RE.match(v):
-            raise ValueError(f"geçersiz hedef adı: {v!r} (küçük harf, rakam, tire)")
+            raise ValueError(_("invalid target name: {name!r} (lowercase letters, digits, hyphens)", name=v))
         return v
 
 
 class BlobPolicy(BaseModel):
-    """Loglara gömülü base64/hex belgelerin nasıl saklanacağı (bkz. es2arc/blobs.py)."""
+    """How base64/hex documents embedded in logs are stored (see es2arc/blobs.py)."""
     mode: Literal["note", "keep"] = "note"
-    # Nota çevirme ne zaman: recompact (önerilen; aktarım ~%20 hızlı, arşiv sıkıştırmaya kadar
-    # geçici olarak büyük) ya da export (aktarım sırasında).
+    # When to turn documents into notes: recompact (recommended; export ~20% faster, archive temporarily
+    # larger until recompaction) or export (during export).
     when: Literal["export", "recompact"] = "recompact"
-    # mode=note iken yine de olduğu gibi saklanacak türler, ör. [pdf, zip]
+    # Kinds still stored as-is when mode=note, e.g. [pdf, zip]
     keep_kinds: list[str] = Field(default_factory=list)
     min_length: int = Field(default=200, ge=64)
 
 
 class ScheduleConfig(BaseModel):
-    """Gece otomatik arşivleme. Pencere içinde önce dün, kalan sürede ES'teki eski günler
-    (en eskiden başlayarak) aktarılır; aynı ES'ten aynı anda tek aktarım yapılır."""
+    """Nightly automatic archiving. Within the window, yesterday is exported first, then older days in ES
+    (starting from the oldest) in the remaining time; only one export runs against the same ES at a time."""
     enabled: bool = False
     window_start: str = "01:00"
     window_end: str = "06:00"
     timezone: str = "Europe/Istanbul"
-    # Cumartesi-pazar için ayrı pencere (ör. 00:00-23:59 ile ilk geçiş hızlanır); boşsa hafta içi penceresi
+    # Separate window for Saturday-Sunday (e.g. 00:00-23:59 speeds up the first pass); if empty, the weekday window
     weekend_start: str | None = None
     weekend_end: str | None = None
-    # Mesai saatleri (yalnız hafta içi): bu saatlerde başlayan aktarım ES'i yormamak için en fazla
-    # `peak_slices` dilimle okur. Boşsa sınır yok.
+    # Business hours (weekdays only): an export started in these hours reads with at most `peak_slices`
+    # slices to spare ES. If empty, no limit.
     peak_start: str | None = None
     peak_end: str | None = None
     peak_slices: int = Field(default=1, ge=1, le=16)
-    # İlk geçiş: yalnız son es_days günü değil, ES'te verisi olan EN ESKİ günden başlayarak her şeyi
-    # arşivle (aday günler ES bakımı indeks kapsamından alınır; verisi olmayan günler atlanır)
+    # First pass: archive everything starting from the OLDEST day with data in ES, not just the last es_days
+    # days (candidate days come from the ES maintenance index coverage; days without data are skipped)
     backfill_all: bool = False
-    # Her pazar penceresinde arşivden rastgele günlerin SHA-256 ile derin doğrulaması
+    # Deep SHA-256 verification of random archived days in every Sunday window
     weekly_deep_verify: bool = True
     deep_verify_sample: int = Field(default=7, ge=1, le=60)
 
@@ -113,7 +114,7 @@ class ScheduleConfig(BaseModel):
         if v in (None, ""):
             return None
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v):
-            raise ValueError(f"saat SS:DD biçiminde olmalı: {v!r}")
+            raise ValueError(_("time must be in HH:MM format: {value!r}", value=v))
         return v
 
     @field_validator("timezone")
@@ -125,9 +126,9 @@ class ScheduleConfig(BaseModel):
 
 
 class MaintenanceConfig(BaseModel):
-    """ES bakımı: arşivlenip doğrulanmış (ve WORM açıksa kilitlenmiş) indekslerin ES'ten silinmesi."""
+    """ES maintenance: deleting from ES indices that are archived and verified (and locked if WORM is on)."""
     auto_delete: bool = False
-    # Silinebilir hale gelen indeks, son gününün doğrulanmasından bu kadar gün sonra otomatik silinir
+    # An index that became deletable is deleted automatically this many days after its last day is verified
     grace_days: int = Field(default=7, ge=0, le=365)
 
 
@@ -138,36 +139,36 @@ class SourceConfig(BaseModel):
     indices: str
     timestamp_field: str = "@timestamp"
     profile: str = "ecs"
-    # Profildeki alan eşlemesini kaynağa özel ezmek için: {core_kolon: [es_alan_yolu, ...]}
+    # Source-specific override of the profile's field mapping: {core_column: [es_field_path, ...]}
     fields: dict[str, list[str]] = Field(default_factory=dict)
     verify_certs: bool = True
     ca_certs: str | None = None
     batch_size: int = 5000
-    # Üretim ES'ini korumak için: istekler arası bekleme ve 429'da yeniden deneme sayısı
+    # To protect the production ES: delay between requests and number of retries on 429
     throttle_ms: int = 0
     max_retries: int = 8
-    # ES'ten okunan bir sayfanın en fazla yaklaşık boyutu (MB). Büyük belgelerde sayfa satır sayısı
-    # kendiliğinden küçülür (tek belgeye kadar); dilim belleği belge boyundan bağımsız kalır.
+    # Approximate maximum size (MB) of a page read from ES. With large documents the page row count
+    # shrinks automatically (down to a single document); slice memory stays independent of document size.
     max_page_mb: int = Field(default=128, ge=8, le=4096)
     rows_per_file: int = 500_000
-    # Büyük dokümanlarda belleği sınırlar: tampon (sıkıştırılmamış) bu boyuta ulaşınca dosya yazılır.
+    # Bounds memory with large documents: a file is written when the (uncompressed) buffer reaches this size.
     max_file_mb: int = 512
     blobs: BlobPolicy = Field(default_factory=BlobPolicy)
-    # Aktarımda ES'ten aynı anda kaç dilim okunur (her dilim ayrı süreç/CPU). ES'e eşzamanlı
-    # istek sayısı da bu kadar olur; 429 gelirse her dilim kendi başına yavaşlar.
+    # How many slices are read from ES at once during export (each slice is its own process/CPU). The number
+    # of concurrent requests to ES is the same; on 429 each slice slows down on its own.
     parallel_slices: int = Field(default=1, ge=1, le=16)
-    # Yeniden sıkıştırma seviyesi. Ölçüm (belgeler nota çevrilmiş dosya): 12 -> 19 yalnız ~%10 küçültür
-    # ama ~8 kat CPU harcar; boyut kazancının asıl kaynağı belge notudur.
+    # Recompression level. Measured (file with documents turned into notes): 12 -> 19 shrinks only ~10%
+    # but costs ~8x CPU; the main source of size savings is the document note.
     recompact_level: int = Field(default=12, ge=1, le=22)
-    # Yeniden sıkıştırmada aynı anda işlenen dosya sayısı (her biri ayrı süreç, ~1,5 GB bellek).
-    # 8 vCPU'da 6: aktarım worker'ına ve ES'e 2 çekirdek kalır.
+    # Number of files processed at once during recompaction (each its own process, ~1.5 GB memory).
+    # 6 on 8 vCPU: leaves 2 cores for the export worker and ES.
     recompact_workers: int = Field(default=6, ge=1, le=16)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
-    # Dosya içi sıralama. Sık aranan kolonlar önce gelirse Parquet min/max ile atlama iyileşir;
-    # benzer satırları yan yana getiren kolonlar (ör. url) ise sıkıştırmayı artırır.
+    # Sort order within a file. Putting frequently searched columns first improves Parquet min/max skipping;
+    # columns that bring similar rows together (e.g. url) improve compression.
     sort_by: list[str] = Field(default_factory=lambda: ["src_ip", "user", "ts"])
-    # Arşivden geri yazma için kaynağın kendi ES'i dışındaki hedefler
+    # Targets other than the source's own ES for restoring from the archive
     restore_targets: list[RestoreTarget] = Field(default_factory=list)
 
     @field_validator("sort_by")
@@ -176,19 +177,19 @@ class SourceConfig(BaseModel):
         allowed = {"ts", "es_index", *CORE_FIELDS}
         bad = [c for c in v if c not in allowed]
         if bad or not v:
-            raise ValueError(f"geçersiz sort_by kolonu: {bad} (izinli: {sorted(allowed)})")
+            raise ValueError(_("invalid sort_by column: {bad} (allowed: {allowed})", bad=bad, allowed=sorted(allowed)))
         return v
 
     @field_validator("name")
     @classmethod
     def _valid_name(cls, v: str) -> str:
         if not ID_RE.match(v):
-            raise ValueError(f"geçersiz kaynak adı: {v!r} (küçük harf, rakam, tire)")
+            raise ValueError(_("invalid source name: {name!r} (lowercase letters, digits, hyphens)", name=v))
         return v
 
 
 class StorageConfig(BaseModel):
-    endpoint: str | None = None  # None/boş => AWS S3
+    endpoint: str | None = None  # None/empty => AWS S3
     region: str = "us-east-1"
     bucket: str
     prefix: str = ""
@@ -199,20 +200,20 @@ class StorageConfig(BaseModel):
         return resolve_env(self.access_key_env), resolve_env(self.secret_key_env)
 
     def base_path(self) -> str:
-        """`bucket/prefix` (sonunda / yok)."""
+        """`bucket/prefix` (no trailing /)."""
         prefix = self.prefix.strip("/")
         return f"{self.bucket}/{prefix}" if prefix else self.bucket
 
 
 class RetentionConfig(BaseModel):
     es_days: int = 90
-    # ES bu veriyi es_days sonunda siliyor mu (ILM)? Hayırsa "silinmek üzere" uyarısı hesaplanmaz.
+    # Does ES delete this data after es_days (ILM)? If not, the "about to be deleted" warning is not computed.
     es_deletes: bool = True
     archive_years: int = 5
-    # Süresi dolan günler (gün + archive_years + 30 gün) arşivden otomatik silinsin mi (bkz. expire.py)
+    # Whether expired days (day + archive_years + 30 days) are deleted from the archive automatically (see expire.py)
     delete_expired: bool = True
-    # WORM (S3 Object Lock): recompact'tan sonra her gün `archive_years` boyunca kilitlenir.
-    # governance: yetkili yönetici kaldırabilir; compliance: kimse kaldıramaz (süre dolana dek).
+    # WORM (S3 Object Lock): after recompact each day is locked for `archive_years`.
+    # governance: an authorized admin can remove it; compliance: nobody can (until it expires).
     lock: Literal["none", "governance", "compliance"] = "none"
 
 
@@ -222,21 +223,21 @@ class TenantConfig(BaseModel):
     storage: StorageConfig
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
-    # Serbest metin not (sorumlu kişi, bağlam, yapılacaklar vb.); arşivlemeyi etkilemez
+    # Free-text note (owner, context, to-dos etc.); does not affect archiving
     notes: str = Field(default="", max_length=10_000)
 
     @field_validator("id")
     @classmethod
     def _valid_id(cls, v: str) -> str:
         if not ID_RE.match(v):
-            raise ValueError(f"geçersiz tenant id: {v!r} (küçük harf, rakam, tire)")
+            raise ValueError(_("invalid tenant id: {id!r} (lowercase letters, digits, hyphens)", id=v))
         return v
 
     def source(self, name: str) -> SourceConfig:
         for s in self.sources:
             if s.name == name:
                 return s
-        raise KeyError(f"{self.id} tenant'ında kaynak yok: {name}")
+        raise KeyError(_("tenant {tenant} has no source: {name}", tenant=self.id, name=name))
 
 
 def load_tenants_file(path: str | Path) -> list[TenantConfig]:

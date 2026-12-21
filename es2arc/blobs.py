@@ -1,13 +1,13 @@
-"""Loglara gömülü base64/hex belgeleri (resim, PDF, ZIP, imza...) kısa bir nota çevirir.
+"""Turns base64/hex documents embedded in logs (images, PDF, ZIP, signatures...) into a short note.
 
-Not biçimi:  {{blob:<sha256>:<bayt>:<tür>}}
-  sha256 : çözülmüş içeriğin (dosyanın kendisinin) SHA-256'sı; uygulama DB/MinIO'daki
-           dosyayla eşleştirmek için kullanılır
-  bayt   : çözülmüş içeriğin boyutu
-  tür    : png, jpeg, gif, pdf, zip, der, html, bin...
+Note format:  {{blob:<sha256>:<bytes>:<kind>}}
+  sha256 : SHA-256 of the decoded content (the file itself); used to match it with the file
+           in the application DB/MinIO
+  bytes  : size of the decoded content
+  kind   : png, jpeg, gif, pdf, zip, der, html, bin...
 
-Uzun alfanümerik bir dizinin gerçekten belge olup olmadığı ayrıca kontrol edilir (geçerli
-base64/hex mi, '/' oranı makul mü); böylece uzun URL yolları gibi metinler nota çevrilmez.
+Whether a long alphanumeric string really is a document is checked separately (is it valid
+base64/hex, is the '/' ratio reasonable); so texts like long URL paths are not turned into notes.
 """
 
 from __future__ import annotations
@@ -50,10 +50,10 @@ def _kind(data: bytes) -> str:
 
 
 def _decode(text: str) -> bytes | None:
-    """Belge gibi görünüyorsa çözülmüş içeriği, görünmüyorsa None döner."""
+    """Returns the decoded content if it looks like a document, otherwise None."""
     if len(text) % 2 == 0 and _HEX.issuperset(text):
         return bytes.fromhex(text)
-    # Gerçek base64'te '/' ~1/64 oranında geçer; yol/URL'lerde çok daha sık.
+    # In real base64 '/' occurs at a ~1/64 rate; in paths/URLs much more often.
     if text.count("/") * 16 > len(text):
         return None
     if len(text) % 4:
@@ -87,7 +87,7 @@ class BlobNoter:
         self.min_length = min_length
         self.pattern = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % min_length)
         self.stats = BlobStats()
-        # Aynı belge bir günde defalarca tekrar ediyor; çözme+hash'i tekrar etmemek için.
+        # The same document repeats many times in a day; avoids repeating decode+hash.
         self._cache: dict[str, str | None] = {}
 
     def _replace(self, m: re.Match) -> str:
@@ -118,7 +118,7 @@ class BlobNoter:
         return self.pattern.sub(self._replace, value)
 
     def obj(self, value: Any) -> Any:
-        """dict/list içindeki tüm metinleri yerinde (yeni nesne döndürerek) işler."""
+        """Processes all strings inside a dict/list in place (by returning a new object)."""
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, dict):
@@ -128,7 +128,7 @@ class BlobNoter:
         return value
 
     def raw_json(self, raw: str | None) -> str | None:
-        """`raw` kolonundaki JSON'u işler; belge yoksa metne dokunmaz."""
+        """Processes the JSON in the `raw` column; leaves the text untouched if there is no document."""
         if raw is None or not self.pattern.search(raw):
             return raw
         from .transform import dumps

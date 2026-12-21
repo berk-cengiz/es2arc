@@ -18,6 +18,7 @@ cd web && npm install && npm run dev     # UI on :5173, API proxied to :8080
 - `pytest` and `npm run build` must pass (CI runs both).
 - Never commit real hostnames, credentials or production data; use `example.com`, `localhost` and
   generated test data.
-- Code comments and messages are partly in Turkish today; new code may use English.
+- Write code, comments and messages in English. Wrap user-facing server messages in `_()` from
+  `es2arc/i18n.py` and add the Turkish text to `es2arc/i18n_tr.py`.
 
 By contributing you agree that your contributions are licensed under the Apache License 2.0.

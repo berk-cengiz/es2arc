@@ -1,12 +1,13 @@
-"""Arşivde DuckDB ile arama. Parquet dosyaları doğrudan S3/MinIO üzerinden okunur.
+"""Searching the archive with DuckDB. Parquet files are read directly from S3/MinIO.
 
-Arşiv `logs` adlı bir görünüm olarak sunulur; `source` ve `date` kolonları dizin
-yapısından (hive partition) gelir ve tarih filtresi verildiğinde ilgisiz günler hiç okunmaz.
+The archive is exposed as a view named `logs`; the `source` and `date` columns come from the
+directory layout (hive partition), and with a date filter irrelevant days are never read.
 
-Web araması (`run_search`) günleri tarih sırasıyla parça parça tarar ve istenen satır sayısına
-ulaşınca durur: "tüm arşivde bu IP" gibi aramalar tüm arşivi okumadan ilk sonuçları döner.
-Her DuckDB bağlantısının belleği sınırlıdır (aşınca diske taşar) ve aynı anda çalışan arama
-sayısı sınırlıdır; böylece birkaç büyük arama sunucunun belleğini tüketmez.
+The web search (`run_search`) scans days chunk by chunk in date order and stops once the requested
+row count is reached: searches like "this IP across the whole archive" return the first results
+without reading the whole archive. Each DuckDB connection has limited memory (spills to disk
+beyond it) and the number of concurrent searches is limited; so a few large searches do not
+exhaust the server's memory.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import pyarrow as pa
 
 from . import catalog
 from .config import TenantConfig
+from .i18n import _
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ def _lit(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-# Arama başına bellek (aşınca geçici diske taşar), iş parçacığı ve aynı anda çalışan arama sayısı
+# Memory per search (spills to temp disk beyond it), threads, and number of concurrent searches
 SEARCH_MEMORY = os.environ.get("ES2ARC_SEARCH_MEMORY", "3GB")
 SEARCH_THREADS = int(os.environ.get("ES2ARC_SEARCH_THREADS", "4"))
 SEARCH_CONCURRENCY = int(os.environ.get("ES2ARC_SEARCH_CONCURRENCY", "2"))
@@ -45,13 +47,13 @@ _slots = threading.BoundedSemaphore(SEARCH_CONCURRENCY)
 
 
 class SearchBusy(RuntimeError):
-    """Aynı anda çalışabilecek arama sayısı dolu."""
+    """The limit of concurrent searches is reached."""
 
 
 class _Slot:
     def __enter__(self):
         if not _slots.acquire(timeout=120):
-            raise SearchBusy(f"şu an {SEARCH_CONCURRENCY} arama çalışıyor; biraz sonra tekrar deneyin")
+            raise SearchBusy(_("{n} searches are running right now; try again shortly", n=SEARCH_CONCURRENCY))
 
     def __exit__(self, *exc):
         _slots.release()
@@ -59,9 +61,9 @@ class _Slot:
 
 def connect(tenant: TenantConfig, source_name: str | None = None, *,
             view: bool = True, days: list[dt.date] | None = None) -> duckdb.DuckDBPyConnection:
-    """DuckDB bağlantısı; `logs` görünümü kaynağın tüm günlerini, `days` verilirse yalnız o günleri okur.
-    Tüm günler glob'u her sorguda binlerce dosyanın listelenip şemasının okunmasına yol açar (tek
-    kayıt için dakikalar); gün belliyse `days` verin."""
+    """DuckDB connection; the `logs` view reads all of the source's days, or only `days` if given.
+    The all-days glob makes every query list thousands of files and read their schemas (minutes
+    for a single record); pass `days` when the day is known."""
     st = tenant.storage
     access_key, secret_key = st.credentials()
     con = duckdb.connect()
@@ -70,7 +72,7 @@ def connect(tenant: TenantConfig, source_name: str | None = None, *,
     con.execute(f"SET temp_directory = {_lit(SEARCH_TEMP)}")
     con.execute("SET preserve_insertion_order = false")
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    # Gün bölümleri UTC; saatler de varsayılan olarak UTC gösterilir (ör. ES2ARC_TZ=Europe/Istanbul).
+    # Day partitions are UTC; times are shown in UTC by default too (e.g. ES2ARC_TZ=Europe/Istanbul).
     con.execute(f"SET TimeZone = {_lit(os.environ.get('ES2ARC_TZ', 'UTC'))}")
     opts = [
         "TYPE s3",
@@ -117,10 +119,10 @@ class SearchFilter:
     status_min: int | None = None
     status_max: int | None = None
     text: str | None = None
-    ts_from: dt.datetime | None = None  # bağlam araması: belirli bir anın ±1 dakikası gibi
+    ts_from: dt.datetime | None = None  # context search: e.g. ±1 minute around a given moment
     ts_to: dt.datetime | None = None
     where: str | None = None
-    substring: bool = False  # metni kelime içinde de ara (arama indeksi kullanılmaz, yavaş)
+    substring: bool = False  # also match text inside words (search index not used, slow)
     columns: list[str] = field(default_factory=lambda: [
         "ts", "source", "app", "src_ip", "user", "action", "url", "status", "message",
     ])
@@ -138,7 +140,7 @@ class SearchFilter:
             conds.append("starts_with(src_ip, ?)")
             params.append(self.ip_prefix)
         if self.level:
-            # Profiller arasında yazım farklı (Error / ERROR / error)
+            # Spelling differs between profiles (Error / ERROR / error)
             conds.append("lower(level) = lower(?)")
             params.append(self.level)
         if self.url_prefix:
@@ -157,7 +159,7 @@ class SearchFilter:
             conds.append("ts <= ?")
             params.append(self.ts_to)
         if self.text:
-            # Büyük/küçük harf duyarsız düz metin; RE2 ile ILIKE'tan ~2 kat hızlı (ölçüldü)
+            # Case-insensitive plain text; with RE2 ~2x faster than ILIKE (measured)
             conds.append("(regexp_matches(message, ?) OR regexp_matches(raw, ?))")
             params += ["(?i)" + re.escape(self.text)] * 2
         if self.where:
@@ -176,14 +178,14 @@ def _audit_text(sql: str, params: list | None) -> str:
 
 
 def _arrow(rel) -> pa.Table:
-    # DuckDB 2.0'da arrow() -> to_arrow_table() olarak yeniden adlandırıldı.
+    # In DuckDB 2.0 arrow() was renamed to to_arrow_table().
     return (getattr(rel, "to_arrow_table", None) or rel.arrow)()
 
 
 def run_query(tenant: TenantConfig, sql: str, params: list | None = None, *,
               source_name: str | None = None, actor_name: str | None = None,
               days: list[dt.date] | None = None) -> pa.Table | None:
-    """Sorguyu çalıştırır ve kim neyi aradı kaydını kataloğa yazar. Hiç dosya yoksa None döner."""
+    """Runs the query and writes a who-searched-what record to the catalog. Returns None if there are no files."""
     who = actor_name or actor()
     audit = _audit_text(sql, params)
     start = time.monotonic()
@@ -211,7 +213,7 @@ def run_query(tenant: TenantConfig, sql: str, params: list | None = None, *,
     return result
 
 
-# --- parça parça, iptal edilebilir arama ----------------------------------------
+# --- chunked, cancellable search ----------------------------------------
 
 @dataclass
 class SearchProgress:
@@ -219,8 +221,8 @@ class SearchProgress:
     days_total: int = 0
     days_done: int = 0
     rows: int = 0
-    days_indexed: int = 0   # arama indeksiyle bakılan gün
-    days_skipped: int = 0   # indeksin "burada yok" dediği, hiç okunmayan gün
+    days_indexed: int = 0   # days checked with the search index
+    days_skipped: int = 0   # days the index ruled out, never read
     cancelled: threading.Event = field(default_factory=threading.Event)
     con: duckdb.DuckDBPyConnection | None = None
 
@@ -235,7 +237,7 @@ def progress(search_id: str) -> SearchProgress | None:
 
 
 def cancel(search_id: str, user: str, *, admin: bool = False) -> bool:
-    """Çalışan aramayı durdurur; o ana kadar bulunan satırlar döner."""
+    """Stops a running search; the rows found so far are returned."""
     with _active_lock:
         p = _active.get(search_id)
     if not p or (p.user != user and not admin):
@@ -254,8 +256,8 @@ def day_glob(tenant: TenantConfig, source_name: str, day: dt.date) -> str:
 
 
 def windows(days: list, first: int = 4, most: int = 64):
-    """Günleri tarih sırasıyla parçalara böler; boş dönen parçadan sonra parça büyür.
-    Üretece parçanın satır sayısı `send` ile bildirilir."""
+    """Splits days into chunks in date order; the chunk grows after a chunk returns nothing.
+    The chunk's row count is reported to the generator with `send`."""
     i, size = 0, first
     while i < len(days):
         n = yield days[i:i + size]
@@ -267,22 +269,22 @@ def windows(days: list, first: int = 4, most: int = 64):
 def run_search(tenant: TenantConfig, flt: SearchFilter, *, source_name: str | None = None,
                actor_name: str | None = None, search_id: str | None = None,
                stats: dict | None = None) -> tuple[pa.Table | None, bool]:
-    """Filtreyi günleri tarih sırasıyla tarayarak çalıştırır; `flt.limit` satıra ulaşınca durur.
-    (tablo, iptal_edildi_mi) döner. Tek arama kaydı yazılır."""
+    """Runs the filter scanning days in date order; stops once `flt.limit` rows are reached.
+    Returns (table, was_cancelled). A single search audit record is written."""
     who = actor_name or actor()
     sql, params = flt.to_sql()
     audit = _audit_text(sql, params)
     start = time.monotonic()
     days = catalog.archived_days(tenant.id, source_name, flt.date_from, flt.date_to)
     prog = SearchProgress(user=who, days_total=len(days))
-    # Arama indeksi: IP / kullanıcı / trace id / metin kelimeleri için yalnız eşleşebilecek dosyalar okunur
+    # Search index: for IP / user / trace id / text words, only files that may match are read
     from . import searchindex
     conds = searchindex.lookups(ip=flt.ip, user=flt.user, trace_id=flt.trace_id,
                                 text=None if flt.substring else flt.text)
     try:
         indexed = searchindex.valid_indexes(tenant.id, days) if conds else {}
     except Exception:
-        log.exception("arama indeksi okunamadı; tam tarama yapılacak")
+        log.exception("could not read search index; doing a full scan")
         indexed = {}
     if search_id:
         with _active_lock:
@@ -357,6 +359,6 @@ def run_search(tenant: TenantConfig, flt: SearchFilter, *, source_name: str | No
         if stats is not None:
             stats.update(days_total=prog.days_total, days_done=prog.days_done,
                          days_indexed=prog.days_indexed, days_skipped=prog.days_skipped)
-        note = " -- iptal edildi" if prog.cancelled.is_set() else ""
+        note = " -- " + _("cancelled") if prog.cancelled.is_set() else ""
         catalog.audit_search(who, tenant.id, audit + note, None if error else prog.rows, error,
                              int((time.monotonic() - start) * 1000))

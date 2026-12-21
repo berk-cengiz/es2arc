@@ -1,7 +1,7 @@
-"""Web arayüzü için uygulama içi kullanıcılar ve oturumlar.
+"""Built-in users and sessions for the web UI.
 
-Şifreler scrypt ile (tuzlu) saklanır. Oturum anahtarı tarayıcıya httpOnly çerez olarak verilir,
-veritabanında yalnızca SHA-256 özeti tutulur. Roller: viewer (arama, durum) ve admin (her şey).
+Passwords are stored with scrypt (salted). The session token is given to the browser as an httpOnly
+cookie; only its SHA-256 digest is kept in the database. Roles: viewer (search, status) and admin (everything).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import re
 import secrets
 
 from . import catalog
+from .i18n import _
 
 ROLES = ("viewer", "admin")
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
@@ -32,7 +33,7 @@ def hash_password(password: str) -> str:
 
 def check_password(password: str, stored: str) -> bool:
     try:
-        _, n, r, p, salt, key = stored.split("$")
+        _scheme, n, r, p, salt, key = stored.split("$")
         expected = base64.b64decode(key)
         got = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt),
                              n=int(n), r=int(r), p=int(p), dklen=len(expected))
@@ -41,17 +42,17 @@ def check_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(got, expected)
 
 
-# Olmayan kullanıcıda da aynı süre harcansın (kullanıcı adı tahminini zorlaştırır).
+# Spend the same time for a non-existent user too (makes guessing usernames harder).
 _DUMMY_HASH = hash_password(secrets.token_hex(16))
 
 
 def validate(username: str | None = None, password: str | None = None, role: str | None = None) -> None:
     if username is not None and not USERNAME_RE.match(username):
-        raise ValueError("kullanıcı adı: küçük harf, rakam, . _ - (2-63 karakter)")
+        raise ValueError(_("username: lowercase letters, digits, . _ - (2-63 characters)"))
     if password is not None and len(password) < MIN_PASSWORD:
-        raise ValueError(f"şifre en az {MIN_PASSWORD} karakter olmalı")
+        raise ValueError(_("password must be at least {n} characters", n=MIN_PASSWORD))
     if role is not None and role not in ROLES:
-        raise ValueError(f"rol: {', '.join(ROLES)}")
+        raise ValueError(_("role: {roles}", roles=", ".join(ROLES)))
 
 
 def create_user(username: str, password: str, role: str) -> None:
@@ -59,7 +60,7 @@ def create_user(username: str, password: str, role: str) -> None:
     with catalog.connect() as conn:
         exists = conn.execute("SELECT 1 FROM users WHERE username = %s", (username,)).fetchone()
         if exists:
-            raise ValueError(f"kullanıcı zaten var: {username}")
+            raise ValueError(_("user already exists: {username}", username=username))
         conn.execute("INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s)",
                      (username, hash_password(password), role))
 
@@ -70,7 +71,7 @@ def update_user(username: str, *, password: str | None = None, role: str | None 
     with catalog.connect() as conn, conn.transaction():
         row = conn.execute("SELECT 1 FROM users WHERE username = %s", (username,)).fetchone()
         if not row:
-            raise KeyError(f"kullanıcı yok: {username}")
+            raise KeyError(_("no such user: {username}", username=username))
         if password is not None:
             conn.execute("UPDATE users SET password_hash = %s WHERE username = %s",
                          (hash_password(password), username))

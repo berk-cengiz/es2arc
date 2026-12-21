@@ -1,0 +1,107 @@
+# Test ortamı: kaynak ES, hedef MinIO ve katalog PostgreSQL. Yalnız yerel test içindir:
+# ES güvenliksiz, parolalar basit. Portlar varsayılan olarak yalnız bu makineye açılır;
+# uzak bir Docker sunucusunda çalıştırırken .env içinde ES2ARC_BIND=0.0.0.0 verin.
+# Portlar diğer projelerle çakışmasın diye 19xxx / 15432 aralığında.
+name: es2arc
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "${ES2ARC_BIND:-127.0.0.1}:19200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      retries: 30
+
+  minio:
+    # Topluluk imajı artık yayımlanmıyor; docker/minio/Dockerfile kaynaktan derler.
+    build: ./docker/minio
+    image: es2arc/minio:RELEASE.2025-10-15T17-29-55Z
+    environment:
+      MINIO_ROOT_USER: es2arc
+      MINIO_ROOT_PASSWORD: es2arc-secret
+    ports:
+      - "${ES2ARC_BIND:-127.0.0.1}:19000:9000"
+      - "${ES2ARC_BIND:-127.0.0.1}:19001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      retries: 30
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: es2arc
+      POSTGRES_PASSWORD: es2arc
+      POSTGRES_DB: es2arc
+    ports:
+      - "${ES2ARC_BIND:-127.0.0.1}:15432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U es2arc"]
+      interval: 5s
+      retries: 30
+
+  # Uygulama (profil: app). Altyapı için yalnızca `docker compose up -d` yeterli;
+  # arayüz + worker için: `docker compose --profile app up -d --build`
+  web:
+    profiles: ["app"]
+    build: .
+    image: es2arc/app:latest
+    env_file: .env
+    environment:
+      ES2ARC_DATABASE_URL: postgresql://es2arc:es2arc@postgres:5432/es2arc
+    ports:
+      - "${ES2ARC_BIND:-127.0.0.1}:18080:8080"
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    profiles: ["app"]
+    image: es2arc/app:latest
+    command: ["es2arc", "worker", "--kinds", "export"]
+    env_file: .env
+    environment:
+      ES2ARC_DATABASE_URL: postgresql://es2arc:es2arc@postgres:5432/es2arc
+    depends_on:
+      postgres: { condition: service_healthy }
+      web: { condition: service_started }
+    restart: unless-stopped
+
+  worker-compact:
+    profiles: ["app"]
+    image: es2arc/app:latest
+    command: ["es2arc", "worker", "--kinds", "recompact,lock,verify"]
+    env_file: .env
+    environment:
+      ES2ARC_DATABASE_URL: postgresql://es2arc:es2arc@postgres:5432/es2arc
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  scheduler:
+    profiles: ["app"]
+    image: es2arc/app:latest
+    command: ["es2arc", "scheduler"]
+    env_file: .env
+    environment:
+      ES2ARC_DATABASE_URL: postgresql://es2arc:es2arc@postgres:5432/es2arc
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  es-data:
+  minio-data:
+  pg-data:

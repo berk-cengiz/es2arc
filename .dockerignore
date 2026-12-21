@@ -1,0 +1,9 @@
+.venv/
+.env
+out/
+**/__pycache__/
+.pytest_cache/
+web/node_modules/
+es2arc/web/static/
+docker/
+tests/

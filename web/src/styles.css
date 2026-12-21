@@ -1,0 +1,277 @@
+body {
+  background: var(--mantine-color-body);
+}
+
+/* Yüzeyler: kartlar, üst bar ve menü gövdeden bir ton açık */
+.mantine-Paper-root,
+.mantine-AppShell-header,
+.mantine-AppShell-navbar {
+  background: var(--es-surface);
+}
+
+.mantine-Paper-root .mantine-Paper-root {
+  background: var(--es-surface-2);
+}
+
+/* Sayılar: mono, sabit genişlik (alt alta hizalı) */
+.num,
+.mantine-Table-td[style*="text-align: right"],
+.mantine-Table-td[data-num] {
+  font-family: var(--mantine-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.kicker {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: var(--mantine-color-dimmed);
+}
+
+.stat-card { container-type: inline-size; min-width: 0; }
+
+.stat-value {
+  font-family: var(--mantine-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+  /* Uzun sayılar (1.444.240.708) dar kartta kesilmesin: karta göre küçülür */
+  font-size: clamp(15px, 8.5cqi, 26px);
+  white-space: nowrap;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  margin-top: 6px;
+}
+
+.stat-value small {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--mantine-color-dimmed);
+  margin-left: 4px;
+}
+
+/* Sol menü */
+.nav-group {
+  padding: 14px 12px 6px;
+}
+
+.nav-link {
+  border-radius: var(--mantine-radius-sm);
+  position: relative;
+}
+
+.nav-link[data-active] {
+  background: var(--mantine-primary-color-light);
+  color: var(--mantine-color-text);
+  box-shadow: inset 3px 0 0 var(--mantine-primary-color-filled);
+}
+
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--mantine-primary-color-filled);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.sys-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--mantine-color-dimmed);
+  cursor: pointer;
+}
+
+.sys-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+/* Giriş ekranı */
+.login-bg {
+  min-height: 100vh;
+  background:
+    radial-gradient(600px 300px at 50% 0%, color-mix(in srgb, var(--mantine-primary-color-filled) 18%, transparent), transparent 70%),
+    linear-gradient(var(--mantine-color-default-border) 1px, transparent 1px) 0 0 / 32px 32px,
+    linear-gradient(90deg, var(--mantine-color-default-border) 1px, transparent 1px) 0 0 / 32px 32px,
+    var(--mantine-color-body);
+}
+
+/* Çalışan gün: hareketli taralı ilerleme parçası */
+.prog-current {
+  background: repeating-linear-gradient(135deg, var(--mantine-color-signal-5) 0 6px, var(--mantine-color-signal-7) 6px 12px) !important;
+  background-size: 17px 17px !important;
+  animation: prog-move 1s linear infinite;
+}
+
+@keyframes prog-move {
+  to { background-position: 17px 0; }
+}
+
+.hatched {
+  background: repeating-linear-gradient(135deg, var(--mantine-color-signal-9) 0 4px, transparent 4px 8px);
+}
+
+.mono {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12px;
+}
+
+.result-row {
+  cursor: pointer;
+}
+
+.cell-ellipsis {
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.json-view {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+
+.blob-note {
+  background: var(--mantine-color-yellow-light);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+
+/* Arşiv takvimi */
+.cal-month {
+  display: grid;
+  grid-template-columns: repeat(7, 14px);
+  gap: 3px;
+}
+
+.cal-day {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--es-surface-2);
+  box-shadow: inset 0 0 0 1px var(--mantine-color-default-border);
+  cursor: pointer;
+}
+
+/* Doğrulanmış günler: arşiv boyutuna göre tek tonlu ısı ölçeği (az → çok) */
+.cal-day[data-level="1"] { background: var(--cal-1); }
+.cal-day[data-level="2"] { background: var(--cal-2); }
+.cal-day[data-level="3"] { background: var(--cal-3); }
+.cal-day[data-level="4"] { background: var(--cal-4); }
+.cal-day[data-state="failed"] { background: #d03b3b; }
+.cal-day[data-state="pending"] { background: transparent; outline: 1.5px dashed #e8a33d; outline-offset: -2px; }
+.cal-day[data-state="running"] { background: transparent; outline: 2px solid var(--mantine-primary-color-filled); outline-offset: -2px; }
+.cal-day[data-state="empty"] { background: repeating-linear-gradient(135deg, var(--mantine-color-dimmed) 0 1.5px, transparent 1.5px 4px); }
+
+:root { --cal-1: #86b6ef; --cal-2: #3987e5; --cal-3: #1c5cab; --cal-4: #0d366b; }
+[data-mantine-color-scheme="dark"] { --cal-1: #184f95; --cal-2: #256abf; --cal-3: #3987e5; --cal-4: #86b6ef; }
+
+/* ES'teki ilk / son veri günü: köşede yeşil üçgen */
+.cal-day { position: relative; }
+.cal-day[data-edge]::after {
+  content: ""; position: absolute; top: -2px; right: -2px;
+  border-style: solid; border-width: 0 7px 7px 0;
+  border-color: transparent #12b886 transparent transparent;
+  filter: drop-shadow(0 0 1px var(--mantine-color-body));
+}
+
+.cal-day.blank {
+  background: transparent;
+  cursor: default;
+}
+
+.cal-day[data-level],
+.cal-day[data-state] {
+  box-shadow: none;
+}
+
+.cal-day:not(.blank):hover {
+  outline: 2px solid var(--mantine-color-text);
+}
+
+/* Genel bakış düzen modu */
+.layout-card {
+  border: 1px dashed var(--mantine-color-default-border);
+  border-radius: var(--mantine-radius-md);
+  padding: 8px;
+  background: var(--mantine-color-body);
+  cursor: grab;
+}
+
+.layout-card[data-dragging] {
+  opacity: 0.5;
+  border-color: var(--mantine-primary-color-filled);
+}
+
+.layout-card[data-hidden] > div:last-child {
+  opacity: 0.35;
+}
+
+/* Arama sonuçları: sabit düzen, tek satır, taşan metin "…" */
+.results-table td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.results-table td.num {
+  font-size: 12.5px;
+}
+
+.th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.th-sort svg {
+  opacity: 0.35;
+}
+
+.th-sort:hover svg,
+.th-sort[data-active] svg {
+  opacity: 1;
+}
+
+.th-sort[data-active] {
+  color: var(--mantine-primary-color-filled);
+}
+
+/* Grafik serileri: sabit sıralı kategorik palet (rol → renk her zaman aynı) */
+:root { --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a; --series-4: #eda100; }
+[data-mantine-color-scheme="dark"] { --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; }
+
+/* Yazdırma: yalnız rapor görünür */
+@media print {
+  .mantine-AppShell-header, .mantine-AppShell-navbar, .no-print { display: none !important; }
+  .mantine-AppShell-main { padding: 0 !important; }
+  body, .mantine-Paper-root { background: #fff !important; color: #000 !important; }
+  .report-table th, .report-table td { color: #000 !important; border-color: #bbb !important; }
+}
+
+.report-table td, .report-table th {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+/* Genel bakış: aynı satırdaki kartlar eşit yükseklikte */
+.overview-grid .mantine-Grid-col > .mantine-Paper-root {
+  height: 100%;
+}

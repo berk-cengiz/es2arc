@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.pytest_cache/
+*.egg-info/
+dist/
+out/
+web/node_modules/
+es2arc/web/static/
+.claude/
+.ops/
+.DS_Store
+
+# Yerel çalışma kopyaları (örnek: config/tenants.example.yaml)
+config/tenants.yaml
+web/tsconfig.tsbuildinfo

@@ -1,0 +1,37 @@
+[project]
+name = "es2arc"
+version = "0.1.0"
+description = "Archive Elasticsearch logs to Parquet + ZSTD on S3-compatible storage and search them with DuckDB."
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = [
+    "elasticsearch>=8.12,<9",
+    "pyarrow>=17",
+    "duckdb>=1.1",
+    "pytz",  # DuckDB timestamptz -> Python dönüşümü için
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.7",
+    "pyyaml>=6",
+    "click>=8.1",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "boto3>=1.35",
+    "tzdata",
+    "numpy>=1.26",  # arama indeksi: metni bayt düzeyinde kelimelere ayırmak için
+    "cryptography>=42",  # katalogdaki ES şifreleri AES-GCM ile şifreli
+    "orjson>=3.10",  # ES yanıtlarını ve raw JSON'u hızlı çözüp yazmak için  # zoneinfo saat dilimleri (Windows ve ince imajlarda sistemde yok)  # S3 Object Lock ve sürüm silme (pyarrow fs bunları desteklemiyor)
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+es2arc = "es2arc.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

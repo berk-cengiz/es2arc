@@ -1,0 +1,53 @@
+# es2arc tenant tanımları. `es2arc tenant apply -f <dosya>` ile kataloğa yazılır.
+# Gizli bilgiler (şifre, anahtar) burada tutulmaz; *_env alanları ortam değişkeni adını gösterir.
+
+tenants:
+  - id: proja
+    name: Proje A
+    storage:
+      endpoint: http://localhost:19000   # MinIO; AWS S3 için boş bırakın
+      region: us-east-1
+      bucket: arc-proja                  # her tenant'a ayrı bucket
+      prefix: ""                         # bucket içinde opsiyonel alt dizin
+      access_key_env: MINIO_ACCESS_KEY
+      secret_key_env: MINIO_SECRET_KEY
+    retention:
+      es_days: 90          # ES'te bu kadar gün kalır, sonrası arşive
+      archive_years: 5     # arşivde saklama süresi (projeye göre değişir)
+    sources:
+      - name: prod-es
+        url: http://localhost:19200
+        auth: { type: none }
+        # auth: { type: basic, username: es2arc_reader, password_env: PROJA_ES_PASSWORD }
+        # auth: { type: api_key, api_key_env: PROJA_ES_API_KEY }
+        indices: "logs-proja-*"
+        timestamp_field: "@timestamp"
+        profile: ecs
+        # Gömülü belgeler: note (varsayılan) => {{blob:sha256:bayt:tür}}; keep => olduğu gibi
+        # blobs: { mode: note, keep_kinds: [pdf] }
+        # Dosya içi sıralama (varsayılan IP aramaları için); [url, ts] ~%10 daha küçük arşiv
+        # sort_by: [src_ip, user, ts]
+
+  - id: projb
+    name: Proje B
+    storage:
+      endpoint: http://localhost:19000
+      region: us-east-1
+      bucket: arc-projb
+      access_key_env: MINIO_ACCESS_KEY
+      secret_key_env: MINIO_SECRET_KEY
+    retention:
+      es_days: 90
+      archive_years: 10
+    sources:
+      - name: legacy-api
+        url: http://localhost:19200
+        auth: { type: none }
+        indices: "applog-projb-*"
+        timestamp_field: "timestamp"
+        profile: generic
+        # Profili bu kaynağa özel alan adlarıyla ezmek için:
+        fields:
+          src_ip: ["clientIp", "remote_addr"]
+          user: ["userName"]
+          action: ["operation"]

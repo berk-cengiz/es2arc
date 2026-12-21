@@ -28,8 +28,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv pip install -e ".[dev]"
-      - run: uv run pytest -q -rs
+      - run: uv venv && uv pip install -e ".[dev]"
+      - run: .venv/bin/pytest -q -rs
 
   web:
     runs-on: ubuntu-latest

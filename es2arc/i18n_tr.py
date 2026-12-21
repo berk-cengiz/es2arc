@@ -5,6 +5,8 @@ tests/test_i18n.py checks this.
 """
 
 TR: dict[str, str] = {
+    "invalid address (credentials, spaces, ? and # are not allowed): {url}": "geçersiz adres (kullanıcı bilgisi, boşluk, ? ve # olamaz): {url}",
+    "{name} is not allowed for {url}; the server operator must allow it (ES2ARC_CREDENTIAL_ENV) or enter a password instead": "{name} bu adreste kullanılamaz: {url}; sunucu yöneticisi izin vermeli (ES2ARC_CREDENTIAL_ENV) ya da şifreyi girin",
     "search failed; see the server log ({kind})": "arama başarısız; ayrıntı sunucu günlüğünde ({kind})",
     "you already have a search running; wait for it or cancel it": "zaten çalışan bir aramanız var; bitmesini bekleyin ya da iptal edin",
     "the stored password belongs to another address; enter the password again for {url}": "kayıtlı şifre başka bir adrese ait; {url} için şifreyi yeniden girin",

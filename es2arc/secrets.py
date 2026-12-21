@@ -80,10 +80,42 @@ def info(names: list[str]) -> dict[str, dict]:
     return {r["name"]: {"updated_at": r["updated_at"], "updated_by": r["updated_by"]} for r in rows}
 
 
+def endpoint(url: str, default_port: int = 9200) -> tuple[str, str, int]:
+    """(scheme, host, port) that a client would really connect to; ValueError for an ambiguous URL.
+
+    Python's urlsplit and the urllib3 parser used by the ES/S3 clients disagree on some inputs
+    (e.g. "https://evil\\@es.internal" - urlsplit sees es.internal, urllib3 connects to evil). Such a
+    URL could make a password stored for one host go to another, so URLs with credentials,
+    backslashes, whitespace, a query or a fragment are refused, and both parsers must agree."""
+    from urllib.parse import urlsplit
+
+    from urllib3.util import parse_url
+    raw = (url or "").strip()
+    full = raw if "://" in raw else f"http://{raw}"
+    if not raw or any(c in raw for c in "\\@ \t\r\n") or "?" in raw or "#" in raw:
+        raise ValueError(f"invalid address: {url!r}")
+    try:
+        a, b = urlsplit(full), parse_url(full)
+        a_port = a.port
+    except ValueError:
+        raise ValueError(f"invalid address: {url!r}") from None
+    scheme = (b.scheme or "").lower()
+    host = (b.host or "").lower().strip("[]")
+    if scheme not in ("http", "https") or not host or host != (a.hostname or "").lower() or b.port != a_port:
+        raise ValueError(f"invalid address: {url!r}")
+    return scheme, host, b.port or (443 if scheme == "https" else default_port)
+
+
+def endpoint_key(url: str | None, default_port: int = 9200) -> str:
+    """'scheme://host:port' of a URL, for binding credentials to an address."""
+    scheme, host, port = endpoint(url or "", default_port)
+    return f"{scheme}://{host}:{port}"
+
+
 def es_name(tenant_id: str, url: str) -> str:
     """Secret record name for a tenant's ES connection (sources using the same ES share it)."""
-    from urllib.parse import urlsplit
-    parts = urlsplit(url if "://" in url else f"http://{url}")
-    host = (parts.hostname or "es").lower()
-    port = parts.port or (443 if parts.scheme == "https" else 9200)
+    try:
+        _scheme, host, port = endpoint(url)
+    except ValueError:
+        return f"es/{tenant_id}/invalid"  # never matches a stored secret; the web layer rejects the URL
     return f"es/{tenant_id}/{host}:{port}"

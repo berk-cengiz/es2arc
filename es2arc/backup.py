@@ -67,8 +67,15 @@ def backup_catalog() -> dict:
     name = f"catalog-{dt.datetime.now(dt.timezone.utc):%Y%m%d-%H%M}.dump"
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, name)
-        subprocess.run(["pg_dump", "--format=custom", "--no-owner", f"--file={path}", database_url()],
-                       check=True, capture_output=True, timeout=1800)
+        # The password goes in the environment, not on the command line: argv is visible in `ps` and
+        # ends up in the TimeoutExpired message, which is stored and shown in the UI.
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        params = conninfo_to_dict(database_url())
+        password = params.pop("password", None)
+        env = {**os.environ, **({"PGPASSWORD": str(password)} if password else {})}
+        subprocess.run(["pg_dump", "--format=custom", "--no-owner", f"--file={path}",
+                        f"--dbname={make_conninfo(**params)}"],
+                       check=True, capture_output=True, timeout=1800, env=env)
         size = os.path.getsize(path)
         storage.upload_file(s3, path, f"{folder}/{name}")
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=KEEP_DAYS)
@@ -97,7 +104,12 @@ def maybe_backup(now: dt.datetime | None = None) -> dict | None:
     try:
         return backup_catalog()
     except Exception as exc:
-        err = exc.stderr.decode(errors="replace")[:500] if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        if isinstance(exc, subprocess.CalledProcessError):
+            err = exc.stderr.decode(errors="replace")[:500]
+        elif isinstance(exc, subprocess.TimeoutExpired):
+            err = f"pg_dump did not finish in {exc.timeout:.0f} s"
+        else:
+            err = str(exc)
         log.exception("catalog backup failed")
         _record({"ok": False, "error": err})
         return None

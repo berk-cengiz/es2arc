@@ -60,9 +60,12 @@ def lock_day(tenant: TenantConfig, source: SourceConfig, day: dt.date) -> LockRe
     manifest = storage.read_json(s3, mpath)
     until = lock_until(day, tenant.retention.archive_years)
     current = manifest_lock(manifest)
+    status = "locked"
     if current and current["mode"] == mode and dt.datetime.fromisoformat(current["until"]) >= until:
-        catalog.set_job_lock(job["id"], dt.datetime.fromisoformat(current["until"]))
-        return LockResult(day=day, status="skipped", until=dt.datetime.fromisoformat(current["until"]))
+        # The manifest records the lock before the objects are locked, so a run that stopped part way
+        # leaves a "locked" manifest over unlocked files: set the retention on every object again
+        # (same date, so it never shortens a lock) instead of trusting the manifest.
+        until, status = dt.datetime.fromisoformat(current["until"]), "skipped"
 
     try:
         if not current:  # a locked manifest cannot be rewritten; the info is added on the first lock
@@ -74,7 +77,7 @@ def lock_day(tenant: TenantConfig, source: SourceConfig, day: dt.date) -> LockRe
         storage.lock_object(tenant.storage, mpath, mode, until)
         storage.purge_noncurrent(tenant.storage, mpath)  # old, unlocked manifest versions
         catalog.set_job_lock(job["id"], until)
-        return LockResult(day=day, status="locked", until=until)
+        return LockResult(day=day, status=status, until=until)
     except Exception as exc:
         log.exception("lock failed: %s/%s %s", tenant.id, source.name, day)
         return LockResult(day=day, status="failed", error=str(exc))

@@ -59,6 +59,65 @@ def _warm_overview() -> None:
 
 # --- security ----------------------------------------------------------------
 
+class _TrustedProxy:
+    """Takes the client IP and scheme from X-Forwarded-* only when the request comes from a trusted
+    proxy (ES2ARC_TRUSTED_PROXIES: IPs, networks or host names such as the Traefik container's).
+
+    Host names are resolved again every minute, because a container's address changes when it is
+    recreated; uvicorn's FORWARDED_ALLOW_IPS only takes fixed addresses, and "*" would let anyone on
+    the network pick the IP that the login lockout and the audit log see."""
+
+    def __init__(self, app, spec: str | None = None):
+        import ipaddress
+        self.app = app
+        self.nets, self.names = [], []
+        for item in filter(None, (x.strip() for x in (spec if spec is not None else
+                                                     os.environ.get("ES2ARC_TRUSTED_PROXIES", "")).split(","))):
+            try:
+                self.nets.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                self.names.append(item)
+        self.resolved: set[str] = set()
+        self.resolved_at = 0.0
+
+    def trusted(self, ip: str) -> bool:
+        import ipaddress
+        import socket
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        if any(addr in n for n in self.nets):
+            return True
+        if self.names and time.monotonic() - self.resolved_at > 60:
+            found: set[str] = set()
+            for name in self.names:
+                try:
+                    found |= {i[4][0] for i in socket.getaddrinfo(name, None)}
+                except OSError:
+                    pass
+            self.resolved, self.resolved_at = found, time.monotonic()
+        return ip in self.resolved
+
+    async def __call__(self, scope, receive, send):
+        client = scope.get("client")
+        if scope["type"] in ("http", "websocket") and client and (self.nets or self.names) and self.trusted(client[0]):
+            headers = dict(scope["headers"])
+            fwd = headers.get(b"x-forwarded-for", b"").decode("latin-1")
+            # The proxy appends the address it saw last, so the rightmost entry is the one to trust.
+            ip = fwd.split(",")[-1].strip() if fwd else ""
+            proto = headers.get(b"x-forwarded-proto", b"").decode("latin-1").strip().lower()
+            scope = dict(scope)
+            if ip:
+                scope["client"] = (ip, 0)
+            if proto in ("http", "https"):
+                scope["scheme"] = proto if scope["type"] == "http" else {"http": "ws", "https": "wss"}[proto]
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_TrustedProxy)
+
+
 @app.middleware("http")
 async def csrf_and_headers(request: Request, call_next):
     # Message language of this request: the UI sends its own language (see es2arc/i18n.py).
@@ -276,7 +335,7 @@ def tenant_detail(tenant_id: str, user: Admin) -> dict:
 # Environment variables an admin may not name as ES/S3 credentials: es2arc's own infrastructure
 # secrets. Otherwise an app admin could point a source at their own host and receive, say,
 # ES2ARC_SECRET_KEY in the Basic-Auth header.
-_FORBIDDEN_ENV_PREFIXES = ("ES2ARC_", "DATABASE_URL", "POSTGRES", "PG", "MINIO_ROOT")
+_FORBIDDEN_ENV_PREFIXES = ("ES2ARC_", "DATABASE_URL", "POSTGRES", "PG", "MINIO_ROOT", "ARCHIVE_ROOT")
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
@@ -285,20 +344,84 @@ def _check_credentials(cfg: TenantConfig) -> None:
 
     - A stored secret (password_secret / api_key_secret) only works with the URL it was stored for
       (`secrets.es_name`), so changing a source's URL cannot send that password elsewhere.
-    - *_env names must look like environment variable names and must not be es2arc's own secrets."""
+    - *_env names must look like environment variable names and must not be es2arc's own secrets.
+    - An *_env credential is bound to the address it is used with: the web UI may keep a
+      (variable, address) pair that a saved project already uses, or one that the server operator
+      allows in ES2ARC_CREDENTIAL_ENV ("NAME=url, ..."), but not send a variable to a new address.
+    - Every address must parse the same way for us and for the clients (see secrets.endpoint)."""
     from .. import secrets
-    conns = [(s.url, s.auth) for s in cfg.sources] + \
-        [(r.url, r.auth) for s in cfg.sources for r in s.restore_targets]
+    conns = _conns(cfg)
+    for url, _auth in conns:
+        try:
+            secrets.endpoint(url)
+        except ValueError:
+            raise HTTPException(400, _("invalid address (credentials, spaces, ? and # are not allowed): {url}",
+                                       url=url)) from None
+    if cfg.storage.endpoint:
+        try:
+            secrets.endpoint(cfg.storage.endpoint, 443)
+        except ValueError:
+            raise HTTPException(400, _("invalid address (credentials, spaces, ? and # are not allowed): {url}",
+                                       url=cfg.storage.endpoint)) from None
     for url, auth in conns:
         for ref in (auth.password_secret, auth.api_key_secret):
-            if ref and ref != secrets.es_name(cfg.id, url.rstrip("/")):
+            if ref and ref != secrets.es_name(cfg.id, url):
                 raise HTTPException(400, _("the stored password belongs to another address; enter the password again for {url}",
                                            url=url))
-    names = [a.password_env for _u, a in conns] + [a.api_key_env for _u, a in conns] + \
-        [cfg.storage.access_key_env, cfg.storage.secret_key_env]
-    for name in filter(None, names):
+    bindings = _env_bindings(cfg)
+    for name, _key in bindings:
         if not _ENV_NAME.match(name) or name.upper().startswith(_FORBIDDEN_ENV_PREFIXES):
             raise HTTPException(400, _("this environment variable cannot be used as a credential: {name}", name=name))
+    new = bindings - _allowed_env_bindings()
+    if new:
+        name, key = sorted(new)[0]
+        raise HTTPException(400, _("{name} is not allowed for {url}; the server operator must allow it "
+                                   "(ES2ARC_CREDENTIAL_ENV) or enter a password instead", name=name, url=key))
+
+
+def _conns(cfg: TenantConfig) -> list:
+    return [(s.url, s.auth) for s in cfg.sources] + \
+        [(r.url, r.auth) for s in cfg.sources for r in s.restore_targets]
+
+
+def _env_bindings(cfg: TenantConfig) -> set[tuple[str, str]]:
+    """(environment variable, 'scheme://host:port') pairs whose value this config sends somewhere."""
+    from .. import secrets
+
+    def key(url: str | None, port: int) -> str:
+        if not url:
+            return "s3://aws"
+        try:
+            return secrets.endpoint_key(url, port)
+        except ValueError:
+            return f"invalid://{url}"
+
+    out = set()
+    for url, auth in _conns(cfg):
+        for name in (auth.password_env, auth.api_key_env):
+            if name:
+                out.add((name, key(url, 9200)))
+    for name in (cfg.storage.access_key_env, cfg.storage.secret_key_env):
+        if name:
+            out.add((name, key(cfg.storage.endpoint, 443)))
+    return out
+
+
+def _allowed_env_bindings() -> set[tuple[str, str]]:
+    from .. import secrets
+    allowed: set[tuple[str, str]] = set()
+    for row in catalog.list_tenants():
+        try:
+            allowed |= _env_bindings(catalog.get_tenant(row["id"]))
+        except KeyError:
+            pass
+    for item in filter(None, (x.strip() for x in os.environ.get("ES2ARC_CREDENTIAL_ENV", "").split(","))):
+        name, _sep, url = item.partition("=")
+        try:
+            allowed.add((name.strip(), secrets.endpoint_key(url.strip()) if url.strip() else "s3://aws"))
+        except ValueError:
+            log.warning("ES2ARC_CREDENTIAL_ENV: invalid entry ignored: %s", name.strip())
+    return allowed
 
 
 def _save_tenant(cfg: TenantConfig, user: dict, action: str) -> dict:

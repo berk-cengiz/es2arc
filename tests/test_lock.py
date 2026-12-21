@@ -70,3 +70,30 @@ def test_plain_bucket_reports_no_lock(lock_storage):
         assert storage.object_lock_enabled(st) is False
     finally:
         storage.client(st).delete_bucket(Bucket=st.bucket)
+
+
+def test_relock_sets_retention_on_every_object_again(monkeypatch):
+    """A manifest that already says "locked" (an earlier run may have stopped part way) is not trusted:
+    every object gets its retention again, with the recorded date."""
+    from types import SimpleNamespace
+
+    from es2arc import lock
+    until = dt.datetime(2031, 1, 2, tzinfo=dt.timezone.utc)
+    manifest = {"files": [{"name": "a.parquet"}, {"name": "b.parquet"}],
+                "lock": {"mode": "compliance", "until": until.isoformat()}}
+    locked, job_lock = [], []
+    monkeypatch.setattr(lock.catalog, "get_job", lambda *a: {"id": 7, "status": "verified"})
+    monkeypatch.setattr(lock.catalog, "set_job_lock", lambda jid, u: job_lock.append(u))
+    monkeypatch.setattr(lock.storage, "object_lock_enabled", lambda st: True)
+    monkeypatch.setattr(lock.storage, "open_fs", lambda st: None)
+    monkeypatch.setattr(lock.storage, "day_dir", lambda st, s, d: "arc/d")
+    monkeypatch.setattr(lock.storage, "manifest_path", lambda st, s, d: "arc/d/_manifest.json")
+    monkeypatch.setattr(lock.storage, "read_json", lambda s3, p: manifest)
+    monkeypatch.setattr(lock.storage, "write_json", lambda *a: pytest.fail("a locked manifest is not rewritten"))
+    monkeypatch.setattr(lock.storage, "lock_object", lambda st, path, mode, u: locked.append((path, u)))
+    monkeypatch.setattr(lock.storage, "purge_noncurrent", lambda st, p: None)
+    tenant = SimpleNamespace(id="t", storage=SimpleNamespace(bucket="arc"),
+                             retention=SimpleNamespace(lock="compliance", archive_years=5))
+    res = lock.lock_day(tenant, SimpleNamespace(name="s"), dt.date(2025, 1, 1))
+    assert res.status == "skipped" and res.until == until and job_lock == [until]
+    assert locked == [("arc/d/a.parquet", until), ("arc/d/b.parquet", until), ("arc/d/_manifest.json", until)]

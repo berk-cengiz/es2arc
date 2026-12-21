@@ -252,7 +252,7 @@ def test_tenant_update_rules(client):
     assert "tenant_update" in actions and "login" in actions
 
 
-def test_tenant_credentials_cannot_be_redirected(client):
+def test_tenant_credentials_cannot_be_redirected(client, monkeypatch):
     """An admin cannot send a stored password or a server secret to a host of their choice."""
     import copy
 
@@ -270,7 +270,21 @@ def test_tenant_credentials_cannot_be_redirected(client):
     for bad in ("ES2ARC_SECRET_KEY", "ES2ARC_DATABASE_URL", "PGPASSWORD", "POSTGRES_PASSWORD", "lower", "A B"):
         r = put(lambda s: env(s, bad))
         assert r.status_code == 400 and "cannot be used" in r.json()["detail"], bad
+    # An env credential is bound to its address: a new (variable, address) pair needs the operator.
+    r = put(lambda s: env(s, "ELASTIC_PASSWORD"))
+    assert r.status_code == 400 and "not allowed" in r.json()["detail"]
+    monkeypatch.setenv("ES2ARC_CREDENTIAL_ENV", f"ELASTIC_PASSWORD={cfg['sources'][0]['url']}")
     assert put(lambda s: env(s, "ELASTIC_PASSWORD")).status_code == 200
+    r = put(lambda s: (env(s, "ELASTIC_PASSWORD"), s.update(url="http://attacker.example:9200")))
+    assert r.status_code == 400 and "not allowed" in r.json()["detail"]
+    # URLs that our parser and the HTTP client read differently are refused outright.
+    for url in ("https://attacker.example\\@10.9.9.9:9200", "http://u:p@10.9.9.9:9200", "http://10.9.9.9:9200?x=1"):
+        assert "invalid address" in put(lambda s: s.update(url=url)).json()["detail"], url
+    bad_storage = copy.deepcopy(cfg)
+    bad_storage["storage"]["endpoint"] = "http://attacker.example:9000"
+    bad_storage["storage"]["access_key_env"] = "ARCHIVE_ACCESS_KEY"
+    r = client.put("/api/tenants/proja", headers=H, json=bad_storage)
+    assert r.status_code == 400 and "not allowed" in r.json()["detail"]
 
     other = secrets.es_name("proja", "http://10.9.9.9:9200")
 
@@ -718,3 +732,23 @@ def test_csv_export_neutralizes_formulas():
     buf = io.StringIO()
     _csv_writer(buf).writerow(['=HYPERLINK("http://x")', "+1", "-cmd", "@SUM(A1)", "ok", 5, -3])
     assert buf.getvalue().strip() == """"'=HYPERLINK(""http://x"")",'+1,'-cmd,'@SUM(A1),ok,5,-3"""
+
+
+def test_trusted_proxy_only_rewrites_from_trusted_addresses():
+    import asyncio
+
+    from es2arc.web.app import _TrustedProxy
+    seen = {}
+
+    async def inner(scope, receive, send):
+        seen.update(client=scope["client"][0], scheme=scope["scheme"])
+
+    def call(client_ip, spec):
+        scope = {"type": "http", "client": (client_ip, 1), "scheme": "http",
+                 "headers": [(b"x-forwarded-for", b"6.6.6.6, 1.2.3.4"), (b"x-forwarded-proto", b"https")]}
+        asyncio.run(_TrustedProxy(inner, spec)(scope, None, None))
+        return seen["client"], seen["scheme"]
+    assert call("172.18.0.5", "172.18.0.5") == ("1.2.3.4", "https")   # rightmost entry, from the proxy
+    assert call("172.18.0.9", "172.18.0.5") == ("172.18.0.9", "http")  # anyone else: headers ignored
+    assert call("127.0.0.1", "localhost") == ("1.2.3.4", "https")     # host names are resolved
+    assert call("172.18.0.5", "") == ("172.18.0.5", "http")

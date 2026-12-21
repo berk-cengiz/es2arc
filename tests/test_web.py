@@ -84,7 +84,7 @@ def test_login_throttle(client):
     for _ in range(5):
         login(client, "reader", "yanlis-sifre-1")
     assert login(client, "reader").status_code == 429
-    throttle.reset("reader")
+    throttle.state.clear()
     assert login(client, "reader").status_code == 200
 
 
@@ -248,6 +248,40 @@ def test_tenant_update_rules(client):
     assert client.put("/api/tenants/proja", headers=H, json={**cfg, "sources": []}).status_code == 400
     assert client.put("/api/tenants/proja", headers=H, json={**cfg, "id": "baska"}).status_code == 400
     assert client.post("/api/tenants", headers=H, json=cfg).status_code == 409
+    actions = [a["action"] for a in client.get("/api/audit/activity").json()["items"]]
+    assert "tenant_update" in actions and "login" in actions
+
+
+def test_tenant_credentials_cannot_be_redirected(client):
+    """An admin cannot send a stored password or a server secret to a host of their choice."""
+    import copy
+
+    from es2arc import secrets
+    login(client, "boss")
+    cfg = client.get("/api/tenants/proja").json()
+
+    def put(mutate):
+        c = copy.deepcopy(cfg)
+        mutate(c["sources"][0])
+        return client.put("/api/tenants/proja", headers=H, json=c)
+
+    def env(src, name):
+        src["auth"] = {"type": "basic", "username": "u", "password_env": name}
+    for bad in ("ES2ARC_SECRET_KEY", "ES2ARC_DATABASE_URL", "PGPASSWORD", "POSTGRES_PASSWORD", "lower", "A B"):
+        r = put(lambda s: env(s, bad))
+        assert r.status_code == 400 and "cannot be used" in r.json()["detail"], bad
+    assert put(lambda s: env(s, "ELASTIC_PASSWORD")).status_code == 200
+
+    other = secrets.es_name("proja", "http://10.9.9.9:9200")
+
+    def secret(src, url, ref):
+        src["url"], src["auth"] = url, {"type": "basic", "username": "u", "password_secret": ref}
+    r = put(lambda s: secret(s, "https://attacker.example", other))
+    assert r.status_code == 400 and "another address" in r.json()["detail"]
+    r = put(lambda s: secret(s, "http://10.9.9.9:9200", secrets.es_name("projb", "http://10.9.9.9:9200")))
+    assert r.status_code == 400
+    assert put(lambda s: secret(s, "http://10.9.9.9:9200/", other)).status_code == 200
+    assert client.put("/api/tenants/proja", headers=H, json=cfg).status_code == 200
     actions = [a["action"] for a in client.get("/api/audit/activity").json()["items"]]
     assert "tenant_update" in actions and "login" in actions
 
@@ -663,3 +697,24 @@ def test_expire_deletes_only_days_past_retention(client, monkeypatch):
     assert expire.run_daily(now) is not None and expire.run_daily(now) is None
     from es2arc.scheduler import DONE
     assert "expired" in DONE
+
+
+def test_login_throttle_is_per_user_and_ip():
+    from es2arc.web.app import _LoginThrottle
+    t = _LoginThrottle(limit=3, ip_limit=6)
+    assert all(t.attempt("admin", "1.1.1.1") for _ in range(3))
+    assert not t.attempt("admin", "1.1.1.1")          # locked for this address
+    assert t.attempt("admin", "2.2.2.2")              # but not for the real admin elsewhere
+    assert t.attempt("bob", "1.1.1.1") and t.attempt("eve", "1.1.1.1")
+    assert not t.attempt("zed", "1.1.1.1")            # spraying from one address stops
+    t.success("admin", "2.2.2.2")
+    assert t.attempt("admin", "2.2.2.2")
+
+
+def test_csv_export_neutralizes_formulas():
+    import io
+
+    from es2arc.web.app import _csv_writer
+    buf = io.StringIO()
+    _csv_writer(buf).writerow(['=HYPERLINK("http://x")', "+1", "-cmd", "@SUM(A1)", "ok", 5, -3])
+    assert buf.getvalue().strip() == """"'=HYPERLINK(""http://x"")",'+1,'-cmd,'@SUM(A1),ok,5,-3"""

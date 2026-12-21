@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -84,26 +85,41 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 
 class _LoginThrottle:
-    """Short lockout after repeated failed logins for the same username."""
+    """Short lockout after repeated failed logins.
 
-    def __init__(self, limit: int = 5, lock_seconds: int = 300):
-        self.limit, self.lock_seconds = limit, lock_seconds
-        self.state: dict[str, tuple[int, float]] = {}
+    Counted per (username, client IP) - so someone else cannot lock an account out from another
+    address - and per client IP across all usernames (limits password spraying). Every attempt is
+    counted *before* the password is checked, so parallel requests cannot slip past the limit;
+    a successful login clears that (username, IP) counter."""
+
+    def __init__(self, limit: int = 5, ip_limit: int = 20, lock_seconds: int = 300, max_keys: int = 10_000):
+        self.limit, self.ip_limit, self.lock_seconds, self.max_keys = limit, ip_limit, lock_seconds, max_keys
+        self.state: dict[tuple[str, str], tuple[int, float]] = {}
         self.lock = threading.Lock()
 
-    def blocked(self, username: str) -> bool:
-        with self.lock:
-            fails, until = self.state.get(username, (0, 0.0))
-            return fails >= self.limit and time.monotonic() < until
+    def _bump(self, key: tuple[str, str], limit: int, now: float) -> bool:
+        fails, until = self.state.get(key, (0, 0.0))
+        if now >= until:
+            fails = 0  # the window has passed
+        if fails >= limit:
+            return False
+        self.state[key] = (fails + 1, now + self.lock_seconds)
+        return True
 
-    def fail(self, username: str) -> None:
+    def attempt(self, username: str, ip: str) -> bool:
+        """Records an attempt; False if this user/IP or this IP is currently locked out."""
+        now = time.monotonic()
         with self.lock:
-            fails, _until = self.state.get(username, (0, 0.0))
-            self.state[username] = (fails + 1, time.monotonic() + self.lock_seconds)
+            if len(self.state) > self.max_keys:  # drop expired entries so the map cannot grow forever
+                self.state = {k: v for k, v in self.state.items() if v[1] > now}
+            return self._bump(("ip", ip), self.ip_limit, now) and self._bump((username, ip), self.limit, now)
 
-    def reset(self, username: str) -> None:
+    def success(self, username: str, ip: str) -> None:
         with self.lock:
-            self.state.pop(username, None)
+            self.state.pop((username, ip), None)
+            fails, until = self.state.get(("ip", ip), (0, 0.0))
+            if fails:
+                self.state[("ip", ip)] = (fails - 1, until)  # a successful login does not count against the IP
 
 
 throttle = _LoginThrottle()
@@ -137,25 +153,31 @@ def _tenant(tenant_id: str) -> TenantConfig:
 # --- session ------------------------------------------------------------------
 
 class LoginBody(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=128)
+    password: str = Field(max_length=1024)
+
+
+def _cookie_secure(request: Request) -> bool:
+    """ES2ARC_COOKIE_SECURE=1/0 forces it; otherwise Secure whenever the request came over HTTPS."""
+    forced = os.environ.get("ES2ARC_COOKIE_SECURE")
+    if forced in ("0", "1"):
+        return forced == "1"
+    return request.url.scheme == "https"
 
 
 @app.post("/api/auth/login")
 def login(body: LoginBody, request: Request, response: Response) -> dict:
     username = body.username.strip().lower()
-    if throttle.blocked(username):
+    ip = request.client.host if request.client else "?"
+    if not throttle.attempt(username, ip):
         raise HTTPException(429, _("too many failed attempts, try again in a few minutes"))
     user = accounts.authenticate(username, body.password)
     if not user:
-        throttle.fail(username)
-        catalog.log_activity(username or "?", "login_failed",
-                             {"ip": request.client.host if request.client else None})
+        catalog.log_activity(username[:64] or "?", "login_failed", {"ip": ip})
         raise HTTPException(401, _("wrong username or password"))
-    throttle.reset(username)
+    throttle.success(username, ip)
     token = accounts.create_session(user["username"])
-    response.set_cookie(COOKIE, token, httponly=True, samesite="strict",
-                        secure=os.environ.get("ES2ARC_COOKIE_SECURE", "0") == "1",
+    response.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=_cookie_secure(request),
                         max_age=accounts.SESSION_HOURS * 3600, path="/")
     catalog.log_activity(user["username"], "login",
                          {"ip": request.client.host if request.client else None})
@@ -251,7 +273,36 @@ def tenant_detail(tenant_id: str, user: Admin) -> dict:
     return _tenant(tenant_id).model_dump()
 
 
+# Environment variables an admin may not name as ES/S3 credentials: es2arc's own infrastructure
+# secrets. Otherwise an app admin could point a source at their own host and receive, say,
+# ES2ARC_SECRET_KEY in the Basic-Auth header.
+_FORBIDDEN_ENV_PREFIXES = ("ES2ARC_", "DATABASE_URL", "POSTGRES", "PG", "MINIO_ROOT")
+_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def _check_credentials(cfg: TenantConfig) -> None:
+    """Credentials in a tenant config must not be redirectable to another host.
+
+    - A stored secret (password_secret / api_key_secret) only works with the URL it was stored for
+      (`secrets.es_name`), so changing a source's URL cannot send that password elsewhere.
+    - *_env names must look like environment variable names and must not be es2arc's own secrets."""
+    from .. import secrets
+    conns = [(s.url, s.auth) for s in cfg.sources] + \
+        [(r.url, r.auth) for s in cfg.sources for r in s.restore_targets]
+    for url, auth in conns:
+        for ref in (auth.password_secret, auth.api_key_secret):
+            if ref and ref != secrets.es_name(cfg.id, url.rstrip("/")):
+                raise HTTPException(400, _("the stored password belongs to another address; enter the password again for {url}",
+                                           url=url))
+    names = [a.password_env for _u, a in conns] + [a.api_key_env for _u, a in conns] + \
+        [cfg.storage.access_key_env, cfg.storage.secret_key_env]
+    for name in filter(None, names):
+        if not _ENV_NAME.match(name) or name.upper().startswith(_FORBIDDEN_ENV_PREFIXES):
+            raise HTTPException(400, _("this environment variable cannot be used as a credential: {name}", name=name))
+
+
 def _save_tenant(cfg: TenantConfig, user: dict, action: str) -> dict:
+    _check_credentials(cfg)
     catalog.upsert_tenant(cfg)
     catalog.log_activity(user["username"], action, {"tenant": cfg.id,
                                                     "sources": [s.name for s in cfg.sources]})
@@ -468,6 +519,7 @@ def wizard_apply(body: WizardBody, user: Admin) -> dict:
         cfg = TenantConfig.model_validate(tenant_dict)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    _check_credentials(cfg)
     catalog.upsert_tenant(cfg)
     catalog.log_activity(user["username"], "wizard_apply", {"tenant": tid, "new": body.new_tenant,
                                                            "sources": names, "url": c.url})
@@ -600,7 +652,7 @@ def integrity_report(body: IntegrityBody, user: User) -> dict | StreamingRespons
         return rep
     buf = io.StringIO()
     buf.write("\ufeff")  # so that Excel recognizes UTF-8
-    w = csv.writer(buf)
+    w = _csv_writer(buf)
     s = rep["summary"]
     w.writerow([_("es2arc integrity report"), f"{rep['tenant_name']} / {rep['source']}", rep["month"]])
     w.writerow([_("generated at"), rep["generated_at"], "WORM", rep["lock_policy"], _("retention (years)"),
@@ -812,13 +864,45 @@ class SearchBody(BaseModel):
         return len(days) - len(searchindex.valid_indexes(self.tenant, days)) <= MAX_TEXT_DAYS
 
 
+_CSV_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+
+
+class _csv_writer:
+    """csv.writer that neutralizes spreadsheet formulas: log fields are written by outsiders, and a
+    cell such as =HYPERLINK(...) would otherwise run when an analyst opens the export in Excel."""
+
+    def __init__(self, buf):
+        self._w = csv.writer(buf)
+
+    def writerow(self, row) -> None:
+        self._w.writerow(["'" + v if isinstance(v, str) and v.startswith(_CSV_FORMULA) else v for v in row])
+
+
 def _jsonable(v: Any) -> Any:
     if isinstance(v, (dt.datetime, dt.date)):
         return v.isoformat()
     return v
 
 
+# One search at a time per user: the global limit (ES2ARC_SEARCH_CONCURRENCY) is small, and one
+# user looping exports must not keep everyone else out.
+_user_searches: set[str] = set()
+_user_searches_lock = threading.Lock()
+
+
 def _run(body: SearchBody, user: dict, limit: int):
+    with _user_searches_lock:
+        if user["username"] in _user_searches:
+            raise HTTPException(429, _("you already have a search running; wait for it or cancel it"))
+        _user_searches.add(user["username"])
+    try:
+        return _run_search(body, user, limit)
+    finally:
+        with _user_searches_lock:
+            _user_searches.discard(user["username"])
+
+
+def _run_search(body: SearchBody, user: dict, limit: int):
     t = _tenant(body.tenant)
     if body.source:
         try:
@@ -836,7 +920,8 @@ def _run(body: SearchBody, user: dict, limit: int):
         raise HTTPException(429, str(exc)) from None
     except Exception as exc:
         log.exception("search failed")
-        raise HTTPException(500, _("search failed: {error}", error=exc)) from None
+        # Details (S3 paths, bucket names) go to the server log, not to the browser.
+        raise HTTPException(500, _("search failed; see the server log ({kind})", kind=type(exc).__name__)) from None
 
 
 @app.post("/api/search")
@@ -879,21 +964,21 @@ def search_cancel(body: CancelBody, user: User) -> dict:
 @app.post("/api/search/export")
 def search_export(body: SearchBody, user: User) -> StreamingResponse:
     flt, table, _cancelled = _run(body, user, MAX_EXPORT)
-    rows = table.to_pylist() if table is not None else []
     catalog.log_activity(user["username"], "search_export",
-                         {"tenant": body.tenant, "rows": len(rows)})
+                         {"tenant": body.tenant, "rows": table.num_rows if table is not None else 0})
 
     def gen():
+        # Converted to Python a batch at a time; the whole result as Python objects would be several GB.
         buf = io.StringIO()
-        w = csv.writer(buf)
-        buf.write("﻿")  # so that Excel recognizes UTF-8
+        w = _csv_writer(buf)
+        buf.write("\ufeff")  # so that Excel recognizes UTF-8
         w.writerow(SEARCH_COLUMNS)
-        for i, r in enumerate(rows):
-            w.writerow([_jsonable(r[c]) for c in SEARCH_COLUMNS])
-            if i % 1000 == 0:
-                yield buf.getvalue()
-                buf.seek(0)
-                buf.truncate()
+        for batch in (table.select(SEARCH_COLUMNS).to_batches(max_chunksize=1000) if table is not None else []):
+            for r in batch.to_pylist():
+                w.writerow([_jsonable(r[c]) for c in SEARCH_COLUMNS])
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate()
         yield buf.getvalue()
 
     name = f"es2arc-{body.tenant}-{flt.date_from}-{flt.date_to}.csv"
@@ -906,6 +991,10 @@ def record(user: User, tenant: str, source: str, date: dt.date, es_id: str,
            es_index: str | None = None) -> dict:
     """A single record in full (including raw). This access is also written to the search log."""
     t = _tenant(tenant)
+    try:
+        t.source(source)  # the name goes into the S3 path
+    except KeyError:
+        raise HTTPException(404, _("source not found: {source}", source=source)) from None
     sql = "SELECT * EXCLUDE (source) FROM logs WHERE date = ? AND es_id = ?"
     params: list = [date, es_id]
     if es_index:

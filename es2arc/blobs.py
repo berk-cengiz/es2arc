@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-import orjson
+import json
 
 NOTE_RE = re.compile(r"\{\{blob:([0-9a-f]{64}):(\d+):([a-z0-9]+)\}\}")
 
@@ -132,4 +132,4 @@ class BlobNoter:
         if raw is None or not self.pattern.search(raw):
             return raw
         from .transform import dumps
-        return dumps(self.obj(orjson.loads(raw)))
+        return dumps(self.obj(json.loads(raw)))

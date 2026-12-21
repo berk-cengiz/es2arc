@@ -5,6 +5,10 @@ tests/test_i18n.py checks this.
 """
 
 TR: dict[str, str] = {
+    "search failed; see the server log ({kind})": "arama başarısız; ayrıntı sunucu günlüğünde ({kind})",
+    "you already have a search running; wait for it or cancel it": "zaten çalışan bir aramanız var; bitmesini bekleyin ya da iptal edin",
+    "the stored password belongs to another address; enter the password again for {url}": "kayıtlı şifre başka bir adrese ait; {url} için şifreyi yeniden girin",
+    "this environment variable cannot be used as a credential: {name}": "bu ortam değişkeni kimlik bilgisi olarak kullanılamaz: {name}",
     "  lock {until:%Y-%m-%d}": "  kilit {until:%Y-%m-%d}",
     "'{action}' is not possible in this state ({status})": "'{action}' bu durumda yapılamaz ({status})",
     "(no records)": "(kayıt yok)",
@@ -119,7 +123,6 @@ TR: dict[str, str] = {
     "role: {roles}": "rol: {roles}",
     "row count changed: {name} {before} -> {after}": "satır sayısı değişti: {name} {before} -> {after}",
     "Row count differs: {name} ({actual} != {expected})": "satır sayısı farklı: {name} ({actual} != {expected})",
-    "search failed: {error}": "arama başarısız: {error}",
     "search index": "arama indeksi",
     "search index {done}/{total} files": "arama indeksi {done}/{total} dosya",
     "SHA-256 differs: {name}": "SHA-256 farklı: {name}",

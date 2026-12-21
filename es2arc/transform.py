@@ -20,7 +20,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 
-import orjson
 from typing import Any
 
 import pyarrow as pa
@@ -159,11 +158,8 @@ def parse_ts(value: Any) -> dt.datetime | None:
 
 
 def dumps(obj: Any) -> str:
-    """Compact JSON (orjson; standard json for edge cases such as integers larger than 64 bits)."""
-    try:
-        return orjson.dumps(obj, default=str).decode()
-    except TypeError:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+    """Compact JSON (standard library; orjson was dropped, see es_source.ByteCountingSerializer)."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def hit_to_row(hit: dict, mapping: dict[str, list[str]], timestamp_field: str,

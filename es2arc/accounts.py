@@ -21,12 +21,15 @@ USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 MIN_PASSWORD = 10
 SESSION_HOURS = 12
 
-_N, _R, _P = 2 ** 14, 8, 1
+# scrypt cost for new hashes (32 MiB per hash). Stored hashes keep their own parameters, so older
+# hashes still verify; they are upgraded the next time the user changes the password.
+_N, _R, _P = 2 ** 15, 8, 1
+_MAXMEM = 256 * 1024 * 1024
 
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
-    key = hashlib.scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32)
+    key = hashlib.scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32, maxmem=_MAXMEM)
     return "scrypt$%d$%d$%d$%s$%s" % (_N, _R, _P, base64.b64encode(salt).decode(),
                                       base64.b64encode(key).decode())
 
@@ -36,7 +39,7 @@ def check_password(password: str, stored: str) -> bool:
         _scheme, n, r, p, salt, key = stored.split("$")
         expected = base64.b64decode(key)
         got = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt),
-                             n=int(n), r=int(r), p=int(p), dklen=len(expected))
+                             n=int(n), r=int(r), p=int(p), dklen=len(expected), maxmem=_MAXMEM)
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(got, expected)

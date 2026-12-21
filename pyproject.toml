@@ -9,7 +9,7 @@ dependencies = [
     "elasticsearch>=8.12,<9",
     "pyarrow>=17",
     "duckdb>=1.1",
-    "pytz",  # DuckDB timestamptz -> Python dönüşümü için
+    "pytz",  # DuckDB timestamptz -> Python conversion
     "psycopg[binary]>=3.2",
     "pydantic>=2.7",
     "pyyaml>=6",
@@ -18,9 +18,8 @@ dependencies = [
     "uvicorn>=0.32",
     "boto3>=1.35",
     "tzdata",
-    "numpy>=1.26",  # arama indeksi: metni bayt düzeyinde kelimelere ayırmak için
-    "cryptography>=42",  # katalogdaki ES şifreleri AES-GCM ile şifreli
-    "orjson>=3.10",  # ES yanıtlarını ve raw JSON'u hızlı çözüp yazmak için  # zoneinfo saat dilimleri (Windows ve ince imajlarda sistemde yok)  # S3 Object Lock ve sürüm silme (pyarrow fs bunları desteklemiyor)
+    "numpy>=1.26",  # search index: splitting text into words at byte level
+    "cryptography>=42",  # ES passwords in the catalog are AES-GCM encrypted
 ]
 
 [project.optional-dependencies]

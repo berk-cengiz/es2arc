@@ -9,7 +9,6 @@ import threading
 import time
 from typing import Iterator
 
-import orjson
 from elasticsearch import ApiError, Elasticsearch
 from elasticsearch.serializer import JsonSerializer
 
@@ -27,18 +26,15 @@ def last_response_bytes() -> int | None:
     return getattr(_resp, "nbytes", None)
 
 
-class OrjsonSerializer(JsonSerializer):
-    """Decodes ES responses with orjson: ~3-5x faster than standard json on large documents."""
+class ByteCountingSerializer(JsonSerializer):
+    """Standard JSON serializer that records the size of the last response (byte-limited pages).
+
+    orjson was used here before; it was dropped because of unpatched memory-safety advisories
+    (2026, e.g. CVE-2026-111182/111186) on input that log writers can control."""
 
     def json_loads(self, data: bytes):
         _resp.nbytes = len(data)
-        return orjson.loads(data)
-
-    def json_dumps(self, data) -> bytes:
-        try:
-            return orjson.dumps(data, default=self.default)
-        except TypeError:
-            return super().json_dumps(data)
+        return super().json_loads(data)
 
 
 def make_client(source: SourceConfig) -> Elasticsearch:
@@ -52,7 +48,7 @@ def connect_es(url: str, *, verify_certs: bool = True, ca_certs: str | None = No
                basic: tuple[str | None, str | None] | None = None, api_key: str | None = None,
                request_timeout: int = 120, max_retries: int = 5) -> Elasticsearch:
     kwargs: dict = dict(
-        serializer=OrjsonSerializer(),
+        serializer=ByteCountingSerializer(),
         request_timeout=request_timeout,
         retry_on_timeout=True,
         max_retries=max_retries,

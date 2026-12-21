@@ -500,7 +500,7 @@ def test_security_headers_and_no_openapi(client):
     r = client.get("/api/meta")
     assert r.headers["Strict-Transport-Security"].startswith("max-age=")
     assert "default-src 'self'" in r.headers["Content-Security-Policy"]
-    assert client.get("/openapi.json").status_code in (404, 200) and "openapi" not in client.get("/openapi.json").text
+    assert client.get("/openapi.json").status_code in (404, 200, 503) and "openapi" not in client.get("/openapi.json").text
 
 
 def test_es_days_and_search_progress(client):

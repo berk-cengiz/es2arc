@@ -208,7 +208,7 @@ export function SearchPage() {
               <TextInput label={t("IP adresi")} placeholder="192.0.2.10" {...text("ip")} />
               <TextInput label={t("Kullanıcı")} {...text("user")} />
               <TextInput label={t("RequestId / iz no")} {...text("trace_id")} />
-              <TextInput label={t("URL başlangıcı")} placeholder="/api/fatura" {...text("url_prefix")} />
+              <TextInput label={t("URL başlangıcı")} placeholder="/api/invoices" {...text("url_prefix")} />
             </SimpleGrid>
             <Collapse in={more}>
               <SimpleGrid cols={{ base: 1, sm: 2, md: 4 }}>

@@ -18,6 +18,12 @@ PostgreSQL katalog: tenant'lar, kaynaklar, işler, dosyalar, denetim kaydı
 Arama: DuckDB Parquet'i doğrudan S3'ten okur (web arayüzü, CLI, SQL)
 ```
 
+## Ekran görüntüleri
+
+| Genel bakış | Arama | Arşiv durumu |
+|---|---|---|
+| [![Genel bakış](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg) | [![Arama](docs/screenshots/search.jpg)](docs/screenshots/search.jpg) | [![Arşiv durumu](docs/screenshots/archive-status.jpg)](docs/screenshots/archive-status.jpg) |
+
 ## Özellikler
 
 - **Kayıpsız arşiv.** Ortak alanlar tipli kolonlara, geri kalan her şey `raw` kolonunda JSON olarak durur.
@@ -118,7 +124,7 @@ es2arc export    -t proja -s prod-es --from 2026-07-18 --to 2026-07-20   # doğr
 es2arc recompact -t proja -s prod-es --from 2026-07-18 --to 2026-07-20 --workers 4
 es2arc verify    -t proja -s prod-es --from 2026-07-18 --to 2026-07-20 --deep
 es2arc jobs      -t proja
-es2arc search    -t proja --from 2026-07-01 --to 2026-07-31 --user kullanici007 --action delete
+es2arc search    -t proja --from 2026-07-01 --to 2026-07-31 --user user007 --action delete
 es2arc search    -t proja --from 2026-07-18 --to 2026-07-18 --where "status >= 500" --format csv -o hatalar.csv
 es2arc sql       -t proja "SELECT src_ip, count(*) n FROM logs WHERE date = DATE '2026-07-18' GROUP BY 1 ORDER BY n DESC LIMIT 10"
 ```

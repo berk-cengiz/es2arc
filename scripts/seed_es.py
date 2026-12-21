@@ -17,10 +17,10 @@ import uuid
 
 from elasticsearch import Elasticsearch, helpers
 
-APPS = ["portal", "odeme-api", "kimlik", "raporlama"]
+APPS = ["portal", "payment-api", "identity", "reporting"]
 ACTIONS = ["login", "logout", "view", "click", "download", "update", "delete", "export"]
-PATHS = ["/", "/hesabim", "/raporlar", "/raporlar/aylik", "/odeme", "/ayarlar", "/api/v1/belgeler"]
-USERS = [f"kullanici{i:03d}" for i in range(250)]
+PATHS = ["/", "/account", "/reports", "/reports/monthly", "/checkout", "/settings", "/api/v1/documents"]
+USERS = [f"user{i:03d}" for i in range(250)]
 IPS = [f"10.{random.randint(0, 3)}.{random.randint(0, 255)}.{random.randint(1, 254)}" for _ in range(400)]
 A_STREAM = "logs-proja-default"
 LEVELS = ["INFO"] * 8 + ["WARN", "ERROR"]

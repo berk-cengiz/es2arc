@@ -18,6 +18,12 @@ PostgreSQL catalog: tenants, sources, jobs, files, audit log
 Search: DuckDB reads Parquet straight from S3 (web UI, CLI, SQL)
 ```
 
+## Screenshots
+
+| Overview | Search | Archive status |
+|---|---|---|
+| [![Overview](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg) | [![Search](docs/screenshots/search.jpg)](docs/screenshots/search.jpg) | [![Archive status](docs/screenshots/archive-status.jpg)](docs/screenshots/archive-status.jpg) |
+
 ## Features
 
 - **Lossless archive.** Common fields go to typed columns; everything else stays as JSON in a `raw` column.

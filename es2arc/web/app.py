@@ -78,7 +78,8 @@ class _TrustedProxy:
             except ValueError:
                 self.names.append(item)
         self.resolved: set[str] = set()
-        self.resolved_at = 0.0
+        # Not 0: monotonic() counts from boot, so for the first minute after one names stayed unresolved.
+        self.resolved_at = float("-inf")
 
     def trusted(self, ip: str) -> bool:
         import ipaddress

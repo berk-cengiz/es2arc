@@ -752,6 +752,14 @@ def test_csv_export_neutralizes_formulas():
     assert buf.getvalue().strip() == """"'=HYPERLINK(""http://x"")",'+1,'-cmd,'@SUM(A1),ok,5,-3"""
 
 
+def test_trusted_proxy_resolves_names_right_after_boot(monkeypatch):
+    from types import SimpleNamespace
+
+    from es2arc.web import app as web
+    monkeypatch.setattr(web, "time", SimpleNamespace(monotonic=lambda: 5.0))   # 5 s after boot
+    assert web._TrustedProxy(None, "localhost").trusted("127.0.0.1")
+
+
 def test_trusted_proxy_only_rewrites_from_trusted_addresses():
     import asyncio
 

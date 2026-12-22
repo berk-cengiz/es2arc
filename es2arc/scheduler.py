@@ -476,7 +476,7 @@ def run_scheduler(interval_seconds: float = 5.0, once: bool = False) -> None:
     from .resources import start_sampler
     start_sampler("scheduler")
     log.warning("scheduler started (every %.0f s)", interval_seconds)
-    last_maintenance = 0.0
+    last_maintenance = float("-inf")  # not 0: monotonic() counts from boot
     while True:
         try:
             tick()

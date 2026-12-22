@@ -44,6 +44,7 @@ class ExportResult:
     skipped: bool = False
     slowdowns: int = 0
     error: str | None = None
+    memory: bool = False  # failed because a slice ran out of memory: retry with a smaller batch
 
 
 def make_noter(source: SourceConfig) -> BlobNoter | None:
@@ -66,6 +67,16 @@ def blob_section(source: SourceConfig, noter: BlobNoter | None, stats: dict | No
 def export_noter(source: SourceConfig) -> BlobNoter | None:
     """Noter to use during export (none if blobs.when=recompact)."""
     return make_noter(source) if source.blobs.when == "export" else None
+
+
+class SliceLost(RuntimeError):
+    """A slice process died without a result, almost always at its memory limit (OOM kill)."""
+
+
+def out_of_memory(exc: BaseException) -> bool:
+    """The slice process was killed at its memory limit, or Python ran out of memory in it."""
+    return isinstance(exc, (SliceLost, MemoryError)) or (
+        isinstance(exc, SliceError) and ": MemoryError:" in str(exc))
 
 
 class SliceError(RuntimeError):
@@ -192,7 +203,7 @@ def _read_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, es, zstd
                     if _pool_lost_worker(pool, pids):
                         # A dead slice (e.g. memory limit/OOM) never returns a result; Pool starts a replacement
                         # but does not rerun the job. Waiting would hang the job forever.
-                        raise RuntimeError(_("slice process ended unexpectedly (possibly memory limit/OOM)"))
+                        raise SliceLost(_("slice process ended unexpectedly (possibly memory limit/OOM)"))
                     try:
                         sid, read, _slow = q.get(timeout=1)
                         done_by_slice[sid] = read
@@ -314,6 +325,6 @@ def export_day(tenant: TenantConfig, source: SourceConfig, day: dt.date, *,
     except Exception as exc:
         log.exception("export failed: %s/%s %s", tenant.id, source.name, day)
         catalog.set_job_status(job_id, "failed", error=str(exc))
-        return ExportResult(day=day, status="failed", error=str(exc))
+        return ExportResult(day=day, status="failed", error=str(exc), memory=out_of_memory(exc))
     finally:
         es.close()

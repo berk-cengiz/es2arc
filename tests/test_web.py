@@ -772,3 +772,51 @@ def test_trusted_proxy_only_rewrites_from_trusted_addresses():
     assert call("172.18.0.9", "172.18.0.5") == ("172.18.0.9", "http")  # anyone else: headers ignored
     assert call("127.0.0.1", "localhost") == ("1.2.3.4", "https")     # host names are resolved
     assert call("172.18.0.5", "") == ("172.18.0.5", "http")
+
+
+def test_export_retry_halves_batch_after_memory_failure(client, monkeypatch):
+    """A day whose slice runs out of memory is retried with half the batch; a later job starts the
+    same day from the last size, and other days keep the configured size."""
+    from es2arc import catalog, tasks
+    from es2arc.exporter import ExportResult
+
+    src = catalog.get_tenant("proja").sources[0]
+    monkeypatch.setattr(tasks, "RETRY_DELAY_SECONDS", 0)
+    seen = []
+
+    def run(fail_until):
+        def fake(tenant, source, day, **kw):
+            seen.append((day.day, source.batch_size))
+            if source.batch_size > fail_until.get(day.day, 0):
+                return ExportResult(day=day, status="failed", error="slice lost", memory=True)
+            return ExportResult(day=day, status="verified", rows=1)
+        return fake
+
+    day = dt.date(2026, 9, 10)
+    tid = tasks.create_task("export", "proja", src.name, day, day + dt.timedelta(days=1),
+                            {"retries": 2, "on_error": "continue"}, "test")
+    # Day 10 passes only at an eighth of the batch: this job tries 1, 1/2 and 1/4 and gives up.
+    # Day 11 passes at once, at the configured size.
+    b = src.batch_size
+    monkeypatch.setattr("es2arc.exporter.export_day", run({10: b // 8, 11: b}))
+    tasks.run_task(tasks.get_task(tid))
+    assert seen == [(10, b), (10, b // 2), (10, b // 4), (11, b)]
+    last = {r["day"]: r for r in tasks.get_task(tid)["results"]}
+    assert last["2026-09-10"]["next_batch"] == b // 8 and last["2026-09-11"]["batch_size"] == b
+
+    seen.clear()
+    tid = tasks.create_task("export", "proja", src.name, day, day, {"retries": 2}, "test")
+    tasks.run_task(tasks.get_task(tid))
+    assert seen == [(10, b // 8)]                          # picks up where the earlier job stopped
+    assert tasks.get_task(tid)["results"][-1]["status"] == "verified"
+
+    # Other failures do not touch the batch.
+    seen.clear()
+    def plain(tenant, source, day, **kw):
+        seen.append(source.batch_size)
+        return ExportResult(day=day, status="failed", error="ES down")
+    monkeypatch.setattr("es2arc.exporter.export_day", plain)
+    tid = tasks.create_task("export", "proja", src.name, day + dt.timedelta(days=5), day + dt.timedelta(days=5),
+                            {"retries": 1}, "test")
+    tasks.run_task(tasks.get_task(tid))
+    assert seen == [b, b]

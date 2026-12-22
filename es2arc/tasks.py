@@ -406,6 +406,25 @@ def peak_slice_limit(opts: dict, source):
     return lambda: peak if scheduler.in_peak(dt.datetime.now(dt.timezone.utc), source.schedule) else after
 
 
+def start_batch(task: dict, source, day: dt.date) -> int:
+    """Export batch to start the day with: the configured size, or the smaller one an earlier attempt
+    at this day left after running out of memory (in this job or an earlier one), so a day that keeps
+    failing is not read again and again at the size that failed."""
+    if task["kind"] != "export":
+        return source.batch_size
+    with catalog.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT x.r FROM tasks t, jsonb_array_elements(t.results) WITH ORDINALITY AS x(r, n)
+             WHERE t.kind = 'export' AND t.tenant_id = %s AND t.source_name = %s AND x.r->>'day' = %s
+             ORDER BY t.id DESC, x.n DESC LIMIT 1
+            """, (task["tenant_id"], source.name, day.isoformat())).fetchone()
+    last = row["r"] if row else None
+    if last and last.get("status") == "failed" and last.get("next_batch"):
+        return max(1, min(source.batch_size, int(last["next_batch"])))
+    return source.batch_size
+
+
 def _run_day(task: dict, tenant, source, day: dt.date, on_progress) -> dict:
     opts = task["options"] or {}
     if task["kind"] == "export":
@@ -427,9 +446,12 @@ def _run_day(task: dict, tenant, source, day: dt.date, on_progress) -> dict:
                                  task["created_by"])
         else:
             follow = None
-        return {"day": day.isoformat(), "status": r.status, "rows": r.rows, "bytes": r.bytes,
-                "skipped": r.skipped, "slowdowns": r.slowdowns, "error": r.error,
-                "followup_task": follow}
+        out = {"day": day.isoformat(), "status": r.status, "rows": r.rows, "bytes": r.bytes,
+               "skipped": r.skipped, "slowdowns": r.slowdowns, "error": r.error,
+               "followup_task": follow}
+        if r.memory:
+            out["memory"] = True
+        return out
     if task["kind"] == "recompact":
         from .recompact import recompact_day
         r = recompact_day(tenant, source, day, zstd_level=opts.get("zstd_level") or source.recompact_level,
@@ -568,7 +590,13 @@ def _run_task(task: dict) -> None:
             return
 
         attempt = 0
+        # Batch for this day: smaller than configured if an earlier attempt ran out of memory.
+        batch = start_batch(task, source, day)
+        if batch != source.batch_size:
+            add_log(task["id"], "info", _("starting with batch {batch} (memory limit on an earlier attempt)",
+                                          batch=batch), base["day"])
         while True:
+            day_source = source if batch == source.batch_size else source.model_copy(update={"batch_size": batch})
             started = time.monotonic()
             day_started_at = dt.datetime.now(dt.timezone.utc).isoformat()
             last_beat = 0.0
@@ -587,7 +615,7 @@ def _run_task(task: dict) -> None:
                     raise TaskAborted(_("Stopped immediately by the user"))
 
             try:
-                result = _run_day(task, tenant, source, day, on_progress)
+                result = _run_day(task, tenant, day_source, day, on_progress)
             except TaskAborted:
                 result = {"day": day.isoformat(), "status": "aborted", "error": _("Stopped immediately")}
             except Exception as exc:
@@ -595,6 +623,12 @@ def _run_task(task: dict) -> None:
                 result = {"day": day.isoformat(), "status": "failed", "error": str(exc)}
             result["duration_s"] = round(time.monotonic() - started, 1)
             result["attempt"] = attempt + 1
+            if task["kind"] == "export":
+                result["batch_size"] = batch
+                if result["status"] == "failed" and result.get("memory") and batch > 1:
+                    # The first page of a run of huge documents arrives before the page byte limit can
+                    # react; a smaller batch makes that page smaller. Next days start at the configured size.
+                    batch = result["next_batch"] = max(1, batch // 2)
 
             cmd = _heartbeat(task["id"], {**base, "message": result["status"]})
             if cmd == "abort" and result["status"] == "failed":
@@ -612,6 +646,9 @@ def _run_task(task: dict) -> None:
             add_log(task["id"], "warn", _("Error: {error} — retrying in {delay} s ({attempt}/{retries})",
                                           error=result.get("error"), delay=delay, attempt=attempt, retries=retries),
                     base["day"])
+            if result.get("next_batch"):
+                add_log(task["id"], "warn", _("memory limit: batch {old} -> {new} for this day",
+                                              old=result["batch_size"], new=batch), base["day"])
             cmd = _wait(task["id"], delay, base)
             if cmd:
                 _append_result(task["id"], result)

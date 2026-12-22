@@ -257,7 +257,8 @@ class Pacer:
     def slow_down(self) -> None:
         self.slowdowns += 1
         self._streak = 0
-        self.batch_size = max(self.MIN_BATCH, self.batch_size // 2)
+        # Never below MIN_BATCH, but never up to it either when the batch is already smaller.
+        self.batch_size = max(min(self.MIN_BATCH, self.batch_size), self.batch_size // 2)
         self.throttle_ms = min(self.MAX_THROTTLE_MS, max(200, self.throttle_ms * 2))
         log.warning("ES under load (429): slowing down -> batch %d, delay %d ms",
                     self.batch_size, self.throttle_ms)

@@ -70,3 +70,14 @@ def test_read_day_staggers_slices_with_limit(monkeypatch, tmp_path):
     starts = sorted(r["started"] - begin for r in res)
     assert starts[1] - starts[0] >= 0.4  # sınır 1 iken sırayla
     assert starts[3] - starts[2] < 0.4  # sınır 4 olunca kalanlar birlikte
+
+
+def test_memory_failures_are_recognised():
+    from es2arc.exporter import SliceError, SliceLost, _export_slice_safe, out_of_memory
+    assert out_of_memory(SliceLost("x")) and out_of_memory(MemoryError())
+    try:
+        _export_slice_safe({"slice_id": 1, "tenant": None})   # fails while parsing: not a memory error
+    except SliceError as exc:
+        assert not out_of_memory(exc)
+    assert out_of_memory(SliceError("slice 1: MemoryError: "))
+    assert not out_of_memory(RuntimeError("ES down"))

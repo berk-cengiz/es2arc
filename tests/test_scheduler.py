@@ -91,6 +91,9 @@ def test_pacer_slows_down_on_429():
     for _ in range(10):
         pacer.slow_down()
     assert pacer.batch_size == Pacer.MIN_BATCH and pacer.throttle_ms == Pacer.MAX_THROTTLE_MS
+    small = Pacer(SourceConfig(name="src", url="http://x", indices="i", batch_size=25, throttle_ms=0))
+    small.slow_down()
+    assert small.batch_size == 25                           # a small batch is never raised to MIN_BATCH
 
 
 def test_non_429_errors_are_not_retried():

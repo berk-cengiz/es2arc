@@ -53,6 +53,8 @@ TR: dict[str, str] = {
     "Environment variable is not set: {name}": "Ortam değişkeni tanımlı değil: {name}",
     "Error: {error}": "hata: {error}",
     "Error: {error} — retrying in {delay} s ({attempt}/{retries})": "hata: {error} — {delay} sn sonra yeniden denenecek ({attempt}/{retries})",
+    "memory limit: batch {old} -> {new} for this day": "bellek sınırı: bu gün için batch {old} -> {new}",
+    "starting with batch {batch} (memory limit on an earlier attempt)": "batch {batch} ile başlanıyor (önceki denemede bellek sınırı)",
     "ES disk is {pct}% full.": "ES diski %{pct} dolu.",
     "ES is older than 7.10: point-in-time is not supported, export will not work.": "ES 7.10'dan eski: point-in-time desteklenmiyor, aktarım çalışmaz.",
     "es2arc integrity report": "es2arc bütünlük raporu",
